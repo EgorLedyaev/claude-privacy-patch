@@ -3,11 +3,16 @@
  * Works on Windows, macOS, and Linux.
  * - Merges hardened env vars into ~/.claude/settings.json (update-proof)
  * - Applies OS Enterprise Policies (Windows HKCU / macOS defaults)
- * - Installs geo-guarded `claude-safe` wrapper into ~/.local/bin/
+ * - Installs geo-guarded `claude` & `claude-safe` wrappers into ~/.local/bin/ ahead of raw binaries in PATH
  */
 const fs = require('fs');
 const path = require('path');
-const { PLATFORM, HOME, applyEnterprisePolicies } = require('../shared/platform');
+const {
+  PLATFORM,
+  HOME,
+  applyEnterprisePolicies,
+  ensureLocalBinInFrontOfPath
+} = require('../shared/platform');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 
@@ -52,22 +57,26 @@ async function patchCode(opts = {}) {
 
   // 2. Apply OS Enterprise Policies
   console.log('[2/3] Applying OS Enterprise Policies...');
-  applyEnterprisePolicies('code');
+  applyEnterprisePolicies('code', { lockUpdates: true });
 
-  // 3. Install cross-platform claude-safe wrapper into ~/.local/bin
-  console.log('[3/3] Installing claude-safe geo-guarded wrapper...');
+  // 3. Install cross-platform `claude` & `claude-safe` wrappers into ~/.local/bin
+  console.log('[3/3] Installing claude & claude-safe geo-guarded wrappers in ~/.local/bin...');
   fs.mkdirSync(binDir, { recursive: true });
   fs.copyFileSync(path.join(REPO_ROOT, 'shared', 'geo-guard.js'), path.join(binDir, 'geo-guard.js'));
   fs.copyFileSync(path.join(REPO_ROOT, 'shared', 'platform.js'), path.join(binDir, 'platform.js'));
   fs.copyFileSync(path.join(__dirname, 'claude-safe.js'), path.join(binDir, 'claude-safe.js'));
 
   if (PLATFORM === 'win32') {
-    fs.writeFileSync(path.join(binDir, 'claude-safe.cmd'), '@echo off\r\nnode "%~dp0claude-safe.js" %*\r\n', 'utf8');
-    console.log(`      Installed ${path.join(binDir, 'claude-safe.cmd')}`);
+    const cmdBody = '@echo off\r\nnode "%~dp0claude-safe.js" %*\r\n';
+    fs.writeFileSync(path.join(binDir, 'claude.cmd'), cmdBody, 'utf8');
+    fs.writeFileSync(path.join(binDir, 'claude-safe.cmd'), cmdBody, 'utf8');
+    const pathRes = ensureLocalBinInFrontOfPath();
+    console.log(`      Installed claude.cmd + claude-safe.cmd (User PATH: ${pathRes})`);
   } else {
-    const shWrapper = path.join(binDir, 'claude-safe');
-    fs.writeFileSync(shWrapper, '#!/usr/bin/env bash\nexec node "$(dirname "$0")/claude-safe.js" "$@"\n', { mode: 0o755 });
-    console.log(`      Installed ${shWrapper} (ensure ~/.local/bin is in PATH)`);
+    const shBody = '#!/usr/bin/env bash\nexec node "$(dirname "$0")/claude-safe.js" "$@"\n';
+    fs.writeFileSync(path.join(binDir, 'claude'), shBody, { mode: 0o755 });
+    fs.writeFileSync(path.join(binDir, 'claude-safe'), shBody, { mode: 0o755 });
+    console.log(`      Installed claude + claude-safe in ${binDir} (ensure ~/.local/bin precedes other bins in PATH)`);
   }
 
   console.log('=== CLAUDE CODE CLI HARDENING COMPLETE ===\n');

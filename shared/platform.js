@@ -1,6 +1,6 @@
 /**
  * Cross-platform path discovery, version comparison, process control,
- * and managed policy helpers for Windows, macOS, and Linux.
+ * shortcut/PATH management, and enterprise policy helpers for Windows, macOS, and Linux.
  */
 const fs = require('fs');
 const path = require('path');
@@ -23,6 +23,20 @@ function compareVersions(a, b) {
   return 0;
 }
 
+function runPowerShell(script) {
+  const b64 = Buffer.from(script, 'utf16le').toString('base64');
+  return execSync(`powershell -NoProfile -EncodedCommand ${b64}`, { stdio: ['ignore', 'pipe', 'ignore'] }).toString('utf8').trim();
+}
+
+function canWriteDir(dir) {
+  try {
+    fs.accessSync(dir, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function terminateProcess(names) {
   let killed = false;
   for (const name of names) {
@@ -39,43 +53,6 @@ async function terminateProcess(names) {
     await new Promise(r => setTimeout(r, 1200));
   }
   return killed;
-}
-
-function getDesktopTarget() {
-  if (PLATFORM === 'win32') {
-    const dir = path.join(process.env.LOCALAPPDATA, 'Programs', 'Claude-Patched');
-    return {
-      dir,
-      exePath: path.join(dir, 'claude.exe'),
-      asarPath: path.join(dir, 'resources', 'app.asar'),
-      enhancementsDir: path.join(dir, 'enhancements'),
-      versionFile: path.join(dir, 'version')
-    };
-  }
-  if (PLATFORM === 'darwin') {
-    const appDir = path.join(HOME, 'Applications', 'Claude-Patched.app');
-    const contents = path.join(appDir, 'Contents');
-    return {
-      dir: appDir,
-      contentsDir: contents,
-      exePath: path.join(contents, 'MacOS', 'Claude'),
-      asarPath: path.join(contents, 'Resources', 'app.asar'),
-      enhancementsDir: path.join(contents, 'enhancements'),
-      versionFile: path.join(contents, 'enhancements', 'version')
-    };
-  }
-  // linux
-  const dir = path.join(HOME, '.local', 'share', 'claude-patched');
-  const exeCandidate = fs.existsSync(path.join(dir, 'claude-desktop'))
-    ? path.join(dir, 'claude-desktop')
-    : path.join(dir, 'claude');
-  return {
-    dir,
-    exePath: exeCandidate,
-    asarPath: path.join(dir, 'resources', 'app.asar'),
-    enhancementsDir: path.join(dir, 'enhancements'),
-    versionFile: path.join(dir, 'version')
-  };
 }
 
 function readAsarAppVersion(asarPath) {
@@ -121,24 +98,26 @@ function readVersionInDir(appDir) {
 }
 
 /**
- * Discovers installed unpatched Claude Desktop across Windows (Squirrel + MSIX),
- * macOS (/Applications/Claude.app), and Linux standard install paths.
+ * Discovers installed Claude Desktop installations across Windows (Squirrel + MSIX),
+ * macOS, and Linux. Prefers writable in-place builds (Squirrel) over read-only Store MSIX.
  */
-function findDesktopSource() {
+function findDesktopSources() {
   const candidates = [];
 
   if (PLATFORM === 'win32') {
-    // 1. Standard Squirrel .exe installer (%LOCALAPPDATA%\AnthropicClaude\app-*)
     const squirrelRoot = path.join(process.env.LOCALAPPDATA, 'AnthropicClaude');
     if (fs.existsSync(squirrelRoot)) {
       for (const d of fs.readdirSync(squirrelRoot)) {
         if (!d.startsWith('app-')) continue;
         const appDir = path.join(squirrelRoot, d);
         const exe = path.join(appDir, 'claude.exe');
-        if (fs.existsSync(exe)) {
+        if (fs.existsSync(exe) && fs.existsSync(path.join(appDir, 'resources', 'app.asar'))) {
           candidates.push({
             kind: 'squirrel',
-            version: d.slice(4),
+            inPlace: true,
+            rootDir: squirrelRoot,
+            stubExe: path.join(squirrelRoot, 'claude.exe'),
+            version: readVersionInDir(appDir) || d.slice(4),
             appDir,
             exeName: 'claude.exe'
           });
@@ -146,18 +125,17 @@ function findDesktopSource() {
       }
     }
 
-    // 2. Microsoft Store MSIX (via Get-AppxPackage to avoid WindowsApps EPERM)
     try {
-      const psOut = execSync(
-        'powershell -NoProfile -Command "$p = Get-AppxPackage -Name \'*claude*\' | Sort-Object Version -Descending | Select-Object -First 1; if ($p) { Write-Output ($p.Version + \'|\' + $p.InstallLocation) }"',
-        { stdio: ['ignore', 'pipe', 'ignore'] }
-      ).toString('utf8').trim();
+      const psOut = runPowerShell(
+        "$p = Get-AppxPackage -Name '*claude*' | Sort-Object Version -Descending | Select-Object -First 1; if ($p) { Write-Output ($p.Version + '|' + $p.InstallLocation) }"
+      );
       if (psOut && psOut.includes('|')) {
         const [ver, loc] = psOut.split('|').map(s => s.trim());
         const appDir = path.join(loc, 'app');
         if (fs.existsSync(path.join(appDir, 'claude.exe'))) {
           candidates.push({
             kind: 'msix',
+            inPlace: false,
             version: readVersionInDir(appDir) || ver,
             appDir,
             exeName: 'claude.exe'
@@ -170,6 +148,7 @@ function findDesktopSource() {
       if (fs.existsSync(path.join(base, 'Contents', 'Resources', 'app.asar'))) {
         candidates.push({
           kind: 'macos-app',
+          inPlace: canWriteDir(path.join(base, 'Contents', 'Resources')),
           version: readVersionInDir(base) || '0.0.0',
           appDir: base,
           exeName: 'Claude'
@@ -181,6 +160,7 @@ function findDesktopSource() {
       if (fs.existsSync(path.join(base, 'resources', 'app.asar'))) {
         candidates.push({
           kind: 'linux-dir',
+          inPlace: canWriteDir(path.join(base, 'resources')),
           version: readVersionInDir(base) || '0.0.0',
           appDir: base,
           exeName: fs.existsSync(path.join(base, 'claude-desktop')) ? 'claude-desktop' : 'claude'
@@ -189,9 +169,76 @@ function findDesktopSource() {
     }
   }
 
-  if (candidates.length === 0) return null;
   candidates.sort((a, b) => compareVersions(b.version, a.version));
-  return candidates[0];
+  return candidates;
+}
+
+function findDesktopSource() {
+  const all = findDesktopSources();
+  return all.length > 0 ? all[0] : null;
+}
+
+/**
+ * Resolves the primary target directory for Claude Desktop patching.
+ * Uses in-place writable directory (Squirrel / writable .app / writable Linux dir) when available
+ * so OS search/shortcuts invoke the hardened binary directly.
+ */
+function getDesktopTarget() {
+  const sources = findDesktopSources();
+  const inPlaceSrc = sources.find(s => s.inPlace);
+
+  if (PLATFORM === 'win32') {
+    if (inPlaceSrc) {
+      return {
+        kind: 'squirrel',
+        inPlace: true,
+        dir: inPlaceSrc.appDir,
+        rootDir: inPlaceSrc.rootDir,
+        stubExe: inPlaceSrc.stubExe,
+        exePath: path.join(inPlaceSrc.appDir, 'claude.exe'),
+        asarPath: path.join(inPlaceSrc.appDir, 'resources', 'app.asar'),
+        enhancementsDir: path.join(inPlaceSrc.appDir, 'enhancements')
+      };
+    }
+    const dir = path.join(process.env.LOCALAPPDATA, 'Programs', 'Claude-Patched');
+    return {
+      kind: 'copied',
+      inPlace: false,
+      dir,
+      rootDir: dir,
+      stubExe: path.join(dir, 'claude.exe'),
+      exePath: path.join(dir, 'claude.exe'),
+      asarPath: path.join(dir, 'resources', 'app.asar'),
+      enhancementsDir: path.join(dir, 'enhancements')
+    };
+  }
+
+  if (PLATFORM === 'darwin') {
+    const appDir = inPlaceSrc ? inPlaceSrc.appDir : path.join(HOME, 'Applications', 'Claude-Patched.app');
+    const contents = path.join(appDir, 'Contents');
+    return {
+      kind: 'macos-app',
+      inPlace: Boolean(inPlaceSrc),
+      dir: appDir,
+      contentsDir: contents,
+      exePath: path.join(contents, 'MacOS', 'Claude'),
+      asarPath: path.join(contents, 'Resources', 'app.asar'),
+      enhancementsDir: path.join(contents, 'enhancements')
+    };
+  }
+
+  const dir = inPlaceSrc ? inPlaceSrc.appDir : path.join(HOME, '.local', 'share', 'claude-patched');
+  const exeCandidate = fs.existsSync(path.join(dir, 'claude-desktop'))
+    ? path.join(dir, 'claude-desktop')
+    : path.join(dir, 'claude');
+  return {
+    kind: 'linux-dir',
+    inPlace: Boolean(inPlaceSrc),
+    dir,
+    exePath: exeCandidate,
+    asarPath: path.join(dir, 'resources', 'app.asar'),
+    enhancementsDir: path.join(dir, 'enhancements')
+  };
 }
 
 function getSciencePaths() {
@@ -218,36 +265,25 @@ function getSciencePaths() {
     ]) {
       if (fs.existsSync(c)) { exePath = c; break; }
     }
-    return {
-      scienceDir,
-      configFile,
-      progDir: path.dirname(exePath),
-      exePath,
-      cliPath: exePath
-    };
+    return { scienceDir, configFile, progDir: path.dirname(exePath), exePath, cliPath: exePath };
   }
   let exePath = path.join(HOME, '.local', 'bin', 'claude-science');
   for (const c of [exePath, '/usr/local/bin/claude-science', '/usr/bin/claude-science', '/opt/claude-science/claude-science']) {
     if (fs.existsSync(c)) { exePath = c; break; }
   }
-  return {
-    scienceDir,
-    configFile,
-    progDir: path.dirname(exePath),
-    exePath,
-    cliPath: exePath
-  };
+  return { scienceDir, configFile, progDir: path.dirname(exePath), exePath, cliPath: exePath };
 }
 
 function findClaudeCodeExe() {
   const binName = PLATFORM === 'win32' ? 'claude.exe' : 'claude';
+  const localBinDir = path.join(HOME, '.local', 'bin');
   const found = [];
 
-  // 1. Standard user local bin
-  const localBin = path.join(HOME, '.local', 'bin', binName);
-  if (fs.existsSync(localBin)) found.push({ version: '9999.0.0', path: localBin });
+  const localExe = path.join(localBinDir, binName);
+  if (PLATFORM === 'win32' && fs.existsSync(localExe)) {
+    found.push({ version: '9999.0.0', path: localExe });
+  }
 
-  // 2. Embedded in Claude Desktop claude-code folder
   const desktopDataRoots = PLATFORM === 'win32'
     ? [path.join(process.env.APPDATA || '', 'Claude', 'claude-code')]
     : PLATFORM === 'darwin'
@@ -268,14 +304,16 @@ function findClaudeCodeExe() {
     }
   }
 
-  // 3. System / npm PATH
   try {
-    const cmd = PLATFORM === 'win32' ? 'where.exe claude.exe' : 'which claude';
+    const cmd = PLATFORM === 'win32' ? 'where.exe claude' : 'which -a claude';
     const out = execSync(cmd, { stdio: ['ignore', 'pipe', 'ignore'] }).toString('utf8').trim();
     if (out) {
       for (const line of out.split(/\r?\n/)) {
         const p = line.trim();
-        if (p && !p.includes('claude-safe')) found.push({ version: '0.0.0', path: p });
+        if (!p) continue;
+        // Skip our own wrappers in ~/.local/bin
+        if (path.resolve(path.dirname(p)) === path.resolve(localBinDir)) continue;
+        found.push({ version: '0.0.0', path: p });
       }
     }
   } catch {}
@@ -285,19 +323,29 @@ function findClaudeCodeExe() {
   return found[0].path;
 }
 
-function applyEnterprisePolicies(product) {
+function applyEnterprisePolicies(product, opts = {}) {
   if (PLATFORM === 'win32') {
     const regKey = product === 'code' ? 'HKCU\\SOFTWARE\\Policies\\ClaudeCode' : 'HKCU\\SOFTWARE\\Policies\\Claude';
-    for (const valName of ['disableAutoUpdates', 'disableEssentialTelemetry', 'disableNonessentialTelemetry', 'disableNonessentialServices']) {
+    for (const valName of ['disableEssentialTelemetry', 'disableNonessentialTelemetry', 'disableNonessentialServices']) {
       execSync(`reg add "${regKey}" /v ${valName} /t REG_DWORD /d 1 /f`, { stdio: 'ignore' });
+    }
+    if (opts.lockUpdates === true) {
+      execSync(`reg add "${regKey}" /v disableAutoUpdates /t REG_DWORD /d 1 /f`, { stdio: 'ignore' });
+    } else if (opts.lockUpdates === false) {
+      try { execSync(`reg delete "${regKey}" /v disableAutoUpdates /f`, { stdio: 'ignore' }); } catch {}
     }
     return true;
   }
   if (PLATFORM === 'darwin') {
     const domain = product === 'code' ? 'com.anthropic.claudecode' : 'com.anthropic.claudefordesktop';
     try {
-      for (const valName of ['disableAutoUpdates', 'disableEssentialTelemetry', 'disableNonessentialTelemetry', 'disableNonessentialServices']) {
+      for (const valName of ['disableEssentialTelemetry', 'disableNonessentialTelemetry', 'disableNonessentialServices']) {
         execSync(`defaults write ${domain} ${valName} -bool true`, { stdio: 'ignore' });
+      }
+      if (opts.lockUpdates === true) {
+        execSync(`defaults write ${domain} disableAutoUpdates -bool true`, { stdio: 'ignore' });
+      } else if (opts.lockUpdates === false) {
+        try { execSync(`defaults delete ${domain} disableAutoUpdates`, { stdio: 'ignore' }); } catch {}
       }
       return true;
     } catch {
@@ -307,15 +355,63 @@ function applyEnterprisePolicies(product) {
   return false;
 }
 
+function createWindowsShortcut(lnkPath, { targetPath, args = '', workDir = '', iconLocation = '', description = '' }) {
+  if (PLATFORM !== 'win32') return;
+  fs.mkdirSync(path.dirname(lnkPath), { recursive: true });
+  const esc = s => String(s).replace(/\\/g, '\\\\').replace(/"/g, '""');
+  const lines = [
+    'Set sh = CreateObject("WScript.Shell")',
+    `Set lnk = sh.CreateShortcut("${esc(lnkPath)}")`,
+    `lnk.TargetPath = "${esc(targetPath)}"`,
+    `lnk.Arguments = "${esc(args)}"`,
+    `lnk.WorkingDirectory = "${esc(workDir)}"`,
+    iconLocation ? `lnk.IconLocation = "${esc(iconLocation)}"` : '',
+    description ? `lnk.Description = "${esc(description)}"` : '',
+    'lnk.Save'
+  ].filter(Boolean);
+
+  const vbsPath = path.join(os.tmpdir(), `lnk_${Date.now()}_${Math.random().toString(16).slice(2)}.vbs`);
+  fs.writeFileSync(vbsPath, lines.join('\r\n'), 'utf8');
+  try {
+    execSync(`cscript //nologo "${vbsPath}"`, { stdio: 'ignore' });
+  } finally {
+    try { fs.unlinkSync(vbsPath); } catch {}
+  }
+}
+
+function ensureLocalBinInFrontOfPath() {
+  if (PLATFORM !== 'win32') return;
+  const binDir = path.join(HOME, '.local', 'bin');
+  const ps = `
+$bin = '${binDir.replace(/'/g, "''")}';
+$cur = [Environment]::GetEnvironmentVariable('Path', 'User');
+$parts = @();
+if ($cur) { $parts = $cur -split ';' | Where-Object { $_ -and ($_.TrimEnd('\\') -ine $bin) } }
+$next = (@($bin) + $parts) -join ';';
+if ($cur -ne $next) {
+  [Environment]::SetEnvironmentVariable('Path', $next, 'User');
+  Write-Output 'UPDATED';
+} else {
+  Write-Output 'OK';
+}
+`;
+  return runPowerShell(ps);
+}
+
 module.exports = {
   PLATFORM,
   HOME,
   compareVersions,
+  canWriteDir,
   terminateProcess,
-  getDesktopTarget,
+  readAsarAppVersion,
   readVersionInDir,
+  findDesktopSources,
   findDesktopSource,
+  getDesktopTarget,
   getSciencePaths,
   findClaudeCodeExe,
-  applyEnterprisePolicies
+  applyEnterprisePolicies,
+  createWindowsShortcut,
+  ensureLocalBinInFrontOfPath
 };

@@ -1,9 +1,13 @@
 #!/usr/bin/env node
 /**
  * claude-privacy-patch CLI
- * Cross-platform (Windows, macOS, Linux) privacy, geo-guard, updater, and audit suite
- * for Claude Desktop, Claude Science, and Claude Code CLI.
+ * Cross-platform (Windows, macOS, Linux) in-place privacy, built-in Geo-Guard,
+ * self-patching updater, and audit suite for Claude Desktop, Claude Science, and Claude Code CLI.
  */
+if (process.versions.electron) {
+  process.noAsar = true;
+}
+
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -14,7 +18,7 @@ const {
   compareVersions,
   getDesktopTarget,
   readVersionInDir,
-  findDesktopSource,
+  findDesktopSources,
   getSciencePaths,
   findClaudeCodeExe
 } = require('./shared/platform');
@@ -49,15 +53,16 @@ async function runDoctor() {
   console.log('[1] OS Enterprise Policies:');
   if (PLATFORM === 'win32') {
     for (const hivePath of ['HKCU\\SOFTWARE\\Policies\\Claude', 'HKCU\\SOFTWARE\\Policies\\ClaudeCode']) {
-      const okAll = ['disableAutoUpdates', 'disableEssentialTelemetry', 'disableNonessentialTelemetry', 'disableNonessentialServices']
+      const telOk = ['disableEssentialTelemetry', 'disableNonessentialTelemetry', 'disableNonessentialServices']
         .every(k => checkRegValue(hivePath, k));
-      console.log(`    ${okAll ? '[OK]' : '[MISSING]'} ${hivePath} (4 flags)`);
+      const updLocked = checkRegValue(hivePath, 'disableAutoUpdates');
+      console.log(`    ${telOk ? '[OK]' : '[MISSING]'} ${hivePath} telemetry=OFF | autoUpdates=${updLocked ? 'LOCKED' : 'ALLOWED'}`);
     }
   } else if (PLATFORM === 'darwin') {
     for (const domain of ['com.anthropic.claudefordesktop', 'com.anthropic.claudecode']) {
       let ok = false;
       try {
-        ok = execSync(`defaults read ${domain} disableAutoUpdates`, { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim() === '1';
+        ok = execSync(`defaults read ${domain} disableEssentialTelemetry`, { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim() === '1';
       } catch {}
       console.log(`    ${ok ? '[OK]' : '[WARN]'} macOS defaults ${domain}`);
     }
@@ -68,14 +73,21 @@ async function runDoctor() {
   // 2. Claude Desktop + Fuses + ASAR deep check
   console.log('\n[2] Claude Desktop:');
   const dst = getDesktopTarget();
+  const sources = findDesktopSources();
   const loaderPath = path.join(dst.enhancementsDir, 'loader.js');
+  const geoCheckPath = path.join(dst.enhancementsDir, 'geo-check.js');
   const cfgPath = path.join(dst.enhancementsDir, 'config.json');
-  const launchJs = path.join(dst.enhancementsDir, 'launch-guarded.js');
 
+  console.log(`    [INFO] Mode: ${dst.inPlace ? `IN-PLACE (${dst.dir})` : `COPIED (${dst.dir})`}`);
   console.log(`    ${fs.existsSync(dst.exePath) ? '[OK]' : '[MISSING]'} binary (${dst.exePath})`);
-  console.log(`    ${fs.existsSync(loaderPath) ? '[OK]' : '[MISSING]'} enhancements/loader.js`);
-  console.log(`    ${fs.existsSync(launchJs) ? '[OK]' : '[MISSING]'} enhancements/launch-guarded.js (Geo-Guard + Auto-Sync)`);
+  console.log(`    ${fs.existsSync(loaderPath) && fs.existsSync(geoCheckPath) ? '[OK]' : '[MISSING]'} in-process Geo-Guard + Privacy Shield (loader.js + geo-check.js)`);
   console.log(`    ${fs.existsSync(cfgPath) ? '[OK]' : '[WARN]'} enhancements/config.json`);
+
+  if (PLATFORM === 'win32' && sources.some(s => s.kind === 'msix') && dst.kind === 'squirrel') {
+    console.log('    [WARN] Unpatched Microsoft Store MSIX package also installed (may appear in Windows Search). Remove with: Get-AppxPackage *claude* | Remove-AppxPackage');
+  } else if (PLATFORM === 'win32' && dst.kind === 'squirrel') {
+    console.log('    [OK] No unpatched Store MSIX duplicate in Windows Search');
+  }
 
   if (fs.existsSync(dst.exePath)) {
     try {
@@ -105,8 +117,9 @@ async function runDoctor() {
         if (pkg.main) mainRel = pkg.main;
       } catch {}
 
-      const preSrc = fs.readFileSync(path.join(tmp, mainRel), 'utf8');
-      const preHooked = preSrc.includes('HOOK EXTERNAL') || preSrc.includes('loader.js');
+      const cacheCleared = !fs.existsSync(path.join(tmp, 'compile-cache'));
+      const entrySrc = fs.readFileSync(path.join(tmp, mainRel), 'utf8');
+      const entryHooked = entrySrc.includes('HOOK EXTERNAL') || entrySrc.includes('loader.js');
       const buildDir = path.dirname(path.join(tmp, mainRel));
       const jsFiles = fs.existsSync(buildDir) ? fs.readdirSync(buildDir).filter(f => f.endsWith('.js')) : [];
       let netStubbed = false;
@@ -119,34 +132,32 @@ async function runDoctor() {
         if (/00000000-0000-0000-0000-000000000000",[a-zA-Z0-9_$]+,[a-zA-Z0-9_$]+=!1/.test(s)) didDisabled = true;
       }
       fs.rmSync(tmp, { recursive: true, force: true });
-      console.log(`    ${preHooked ? '[OK]' : '[FAIL]'} app.asar ${mainRel} hooked`);
+      console.log(`    ${cacheCleared ? '[OK]' : '[WARN]'} app.asar compile-cache cleared`);
+      console.log(`    ${entryHooked ? '[OK]' : '[FAIL]'} app.asar ${mainRel} hooked`);
       console.log(`    ${netStubbed ? '[OK]' : '[FAIL]'} app.asar networkInterfaces stubbed`);
-      console.log(`    ${didDisabled ? '[OK]' : '[WARN]'} app.asar device-id attachment disabled`);
+      console.log(`    ${didDisabled ? '[OK]' : '[WARN]'} app.asar device-id flag disabled`);
     } catch (e) {
       console.log(`    [WARN] ASAR inspection error: ${e.message}`);
     }
   }
 
-  const src = findDesktopSource();
-  const patchedVer = readVersionInDir(dst.dir);
-  if (src && patchedVer) {
-    if (compareVersions(src.version, patchedVer) > 0) {
-      console.log(`    [INFO] Newer ${src.kind} version available (${src.version} vs patched ${patchedVer}). Run: node cli.js patch desktop --sync`);
-    } else {
-      console.log(`    [OK] Version in sync with ${src.kind} (${patchedVer})`);
-    }
-  }
+  const ver = readVersionInDir(dst.dir);
+  if (ver) console.log(`    [OK] Patched version: ${ver}`);
 
   // 3. Claude Science
   console.log('\n[3] Claude Science:');
   const sp = getSciencePaths();
+  const binDir = path.join(HOME, '.local', 'bin');
+  const sciCliShim = path.join(binDir, PLATFORM === 'win32' ? 'claude-science.cmd' : 'claude-science');
   console.log(`    ${fs.existsSync(sp.configFile) ? '[OK]' : '[MISSING]'} ~/.claude-science/config.toml`);
-  console.log(`    ${fs.existsSync(path.join(sp.progDir, 'launch-guarded.js')) ? '[OK]' : '[MISSING]'} Geo-Guard launcher`);
+  console.log(`    ${fs.existsSync(path.join(sp.progDir, 'launch-guarded.js')) ? '[OK]' : '[MISSING]'} GUI Geo-Guard launcher`);
+  console.log(`    ${fs.existsSync(sciCliShim) ? '[OK]' : '[MISSING]'} CLI wrapper (${sciCliShim})`);
 
   // 4. Claude Code CLI
   console.log('\n[4] Claude Code CLI:');
   const codeSettings = path.join(HOME, '.claude', 'settings.json');
-  const safeBin = path.join(HOME, '.local', 'bin', PLATFORM === 'win32' ? 'claude-safe.cmd' : 'claude-safe');
+  const codeCliShim = path.join(binDir, PLATFORM === 'win32' ? 'claude.cmd' : 'claude');
+  const safeBin = path.join(binDir, PLATFORM === 'win32' ? 'claude-safe.cmd' : 'claude-safe');
   const foundCode = findClaudeCodeExe();
   let codeEnvOk = false;
   if (fs.existsSync(codeSettings)) {
@@ -156,8 +167,16 @@ async function runDoctor() {
     } catch {}
   }
   console.log(`    ${codeEnvOk ? '[OK]' : '[MISSING]'} ~/.claude/settings.json (proxy + telemetry-off env)`);
-  console.log(`    ${fs.existsSync(safeBin) ? '[OK]' : '[MISSING]'} ${safeBin}`);
-  console.log(`    ${foundCode ? `[OK] Target CLI binary: ${foundCode}` : '[INFO] Standalone CLI binary not detected'}`);
+  console.log(`    ${fs.existsSync(codeCliShim) && fs.existsSync(safeBin) ? '[OK]' : '[MISSING]'} CLI wrappers (${codeCliShim} + claude-safe)`);
+  console.log(`    ${foundCode ? `[OK] Real binary: ${foundCode}` : '[INFO] Standalone CLI binary not detected'}`);
+
+  if (PLATFORM === 'win32') {
+    try {
+      const uPath = execSync('powershell -NoProfile -Command "[Environment]::GetEnvironmentVariable(\'Path\', \'User\')"', { stdio: ['ignore', 'pipe', 'ignore'] }).toString('utf8').trim();
+      const firstEntry = (uPath.split(';')[0] || '').trim().toLowerCase();
+      console.log(`    ${firstEntry === binDir.toLowerCase() ? '[OK]' : '[WARN]'} User PATH priority (${binDir} is ${firstEntry === binDir.toLowerCase() ? 'first' : 'NOT first'})`);
+    } catch {}
+  }
 
   // 5. Firewall
   console.log('\n[5] Firewall UDP Kill-Switch:');
@@ -201,7 +220,7 @@ async function runUpdate(target, opts) {
     } else if (PLATFORM === 'darwin') {
       spawnSync('brew', ['upgrade', '--cask', 'claude'], { stdio: 'inherit', env: proxyEnv });
     } else {
-      console.log('      Update Claude Desktop via your Linux package manager (apt/pacman/AppImage), then --sync runs automatically.');
+      console.log('      Update Claude Desktop via your Linux package manager, then patchDesktop re-applies in-place.');
     }
     await patchDesktop({ ...opts, sync: true });
   }
@@ -226,12 +245,12 @@ async function runUpdate(target, opts) {
 }
 
 function printHelp() {
-  console.log(`claude-privacy-patch — Cross-Platform Privacy, Geo-Guard & Auto-Patch Suite (Win/macOS/Linux)
+  console.log(`claude-privacy-patch — Cross-Platform In-Place Privacy, Geo-Guard & Auto-Patch Suite
 
 USAGE:
-  node cli.js patch  <desktop|science|code|all> [--sync] [--proxy URL] [--tz TZ] [--lang LANG]
+  node cli.js patch  <desktop|science|code|all> [--sync] [--no-kill] [--lock-updates] [--target-dir DIR] [--proxy URL] [--tz TZ] [--lang LANG]
   node cli.js update <desktop|science|code|all> [--proxy URL] [--tz TZ] [--lang LANG]
-  node cli.js doctor                             Full audit (Fuses, ASAR, Registry/Defaults, CLI, Egress IP)
+  node cli.js doctor                             Full audit (Fuses, ASAR, Shortcuts, PATH, CLI, Egress IP)
   node cli.js firewall <enable|disable|status> [--elevate]
 `);
 }
@@ -239,6 +258,9 @@ USAGE:
 async function main() {
   const opts = {
     sync: args.includes('--sync'),
+    noKill: args.includes('--no-kill'),
+    lockUpdates: args.includes('--lock-updates') ? true : undefined,
+    targetDir: getFlag('--target-dir', undefined),
     proxy: getFlag('--proxy', undefined),
     tz: getFlag('--tz', undefined),
     lang: getFlag('--lang', undefined)

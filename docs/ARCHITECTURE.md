@@ -1,25 +1,14 @@
-# Техническая архитектура патча (Win / macOS / Linux)
+# Техническая архитектура (v3.0 In-Place + Built-In Geo-Guard)
 
-## 1. Общий слой (`shared/`)
-- **`shared/platform.js`**: абстракция путей, завершения процессов и чтения политик:
-  - *Claude Desktop source*: Windows (`%LOCALAPPDATA%\AnthropicClaude\app-*` Squirrel + `Get-AppxPackage` без ошибки `EPERM` на `WindowsApps`), macOS (`/Applications/Claude.app`), Linux (`/opt/Claude`, `/usr/lib/claude-desktop`, `~/.local/share/claude-desktop`).
-  - *Claude Science*: конфиг `~/.claude-science/config.toml` + поиск бинарника на Win/macOS/Linux.
-  - *Claude Code CLI*: динамический поиск самой свежей версии бинарника (`~/.local/bin/`, каталог `claude-code/` от Claude Desktop на всех ОС, системный `PATH`).
-  - *Политики*: `HKCU\SOFTWARE\Policies\Claude` и `ClaudeCode` (Windows), `defaults write com.anthropic.claudefordesktop` / `claudecode` (macOS).
-- **`shared/geo-guard.js`**: HTTPS CONNECT через настроенный локальный прокси к `ipapi.co` (fallback `ipinfo.io`), блокировка запуска при недоступности прокси или egress-стране `RU`/`BY`.
-- **`shared/launch-guarded.js`**: кроссплатформенный Geo-Guard лаунчер с нативными диалогами ошибок (`MessageBox`, `osascript`, `zenity`/`notify-send`) и поддержкой `--auto-sync` (проверяет выход новой версии перед запуском).
-- **`shared/firewall.js`**: на Windows управляет исходящими правилами `netsh advfirewall` для блокировки UDP на бинарниках Desktop, Science и Code CLI.
-
-## 2. Claude Desktop (`claude-desktop/`)
-- **Electron Fuses**: отключение `EnableEmbeddedAsarIntegrityValidation` и `OnlyLoadAppFromAsar` (на macOS — в `Electron Framework`, затем `codesign --force --deep --sign -`).
-- **Динамическая точка входа**: читает `package.json` внутри `app.asar` (по умолчанию `.vite/build/index.pre.js`) и подключает внешний `enhancements/loader.js`.
-- **Chromium DNS-Lock & WebRTC Shield**: `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`, `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, `--disable-webrtc-hw-decoding`.
-- **Все сессии (`session-created` + `defaultSession`)**: `setProxy`, отмена запросов на домены телеметрии (`sentry.io`, `datadoghq.com`, `statsig.com`, `growthbook.io`), удаление `anthropic-device-id`, `ant-did`, `anthropic-anonymous-id`, `x-datadog-*`, `sentry-trace`, `baggage`.
-- **JS Spoofing в рендерере**: подмена `Intl.DateTimeFormat`, `Date.prototype.getTimezoneOffset`, `navigator.language(s)` при `dom-ready`.
-- **Node.js `env`**: `HTTP_PROXY`, `HTTPS_PROXY`, `TZ` и официальные флаги отключения телеметрии/автоапдейтера Claude Code (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`, `DISABLE_AUTOUPDATER=1`, `DISABLE_BUG_COMMAND=1`).
-
-## 3. Claude Science (`claude-science/`)
-Учитывая встроенный в `claude-science.exe` SHA-256 манифест `shell`, конфигурация выполняется без нарушения целостности: через `~/.claude-science/config.toml`, политики ОС и Geo-Guarded лаунчер.
-
-## 4. Claude Code CLI (`claude-code/`)
-`~/.claude/settings.json` (`env`) сохраняется при любых обновлениях CLI, а обёртка `~/.local/bin/claude-safe` при каждом запуске проверяет egress IP через прокси и запускает самую новую установленную версию `claude`.
+## 1. Почему в v3.0 защита работает даже без ярлыка
+1. **Claude Desktop (`claude-desktop/`)**:
+   - **In-Place Squirrel (`%LOCALAPPDATA%\AnthropicClaude\app-*`)**: модифицируется напрямую активная версия, на которую ведут заглушка `AnthropicClaude\claude.exe`, меню Пуск, `App Paths`, Chrome Native Host и `claude://`.
+   - **Synchronous In-Process Geo-Guard (`loader.js` → `geo-check.js`)**: на первой строке `pkg.main` (`launcher.js` или `index.pre.js`) до `app.whenReady()` запускается синхронная проверка через `cfg.nodePath` (`node`, т.к. Electron fuse `RunAsNode` в `claude.exe` отключён). При недоступности прокси или egress-стране `RU`/`BY` процесс завершается с системным окном ошибки (код 2) до установления сетевых соединений (за исключением внутренних хуков `--squirrel-*`).
+   - **Chromium DNS & WebRTC Hardening**: `app.configureHostResolver({ enableBuiltInResolver: false, secureDnsMode: 'off' })`, `--proxy-server`, `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, `--disable-webrtc-hw-decoding` (флаг `--host-resolver-rules` не используется, т.к. блокируется встроенным списком `M2` в Claude Desktop `6.x`).
+   - **Telemetry Path Blocking**: помимо блокировки доменов `sentry.io`, `datadoghq.com`, `statsig.com`, `growthbook.io`, блокируются first-party пути `/api/v2/rum` и `/api/event_logging/*`.
+   - **Clear V8 `compile-cache`**: новые релизы (например, `6.28899.6`) поставляются с `.jsc` байткодом внутри `app.asar`. Патчер удаляет `compile-cache/`, чтобы V8 гарантированно исполнял пропатченный JS.
+   - **In-App AutoUpdater Hook**: `loader.js` подписывается на `autoUpdater.on('update-downloaded')` / `before-quit-for-update` и запускает `patchDesktop({ targetDir: newAppDir, noKill: true })` на свежераспакованную соседнюю папку `app-*` ещё до перезапуска.
+2. **Claude Science (`claude-science/`)**:
+   - Демон `claude-science.exe` контролирует целостность `runtime/<ver>/shell/` по встроенному SHA-256, поэтому обёртка сделана на уровне конфига (`~/.claude-science/config.toml`), политик, ярлыков (Рабочий стол + Пуск) и перехвата `claude-science` в `~/.local/bin/` (поставленном **впереди** папки установки в `PATH`).
+3. **Claude Code CLI (`claude-code/`)**:
+   - Обёртки `claude` / `claude.cmd` и `claude-safe` в `~/.local/bin/` (в начале пользовательского `PATH`) проверяют Geo-Guard при каждом запуске и передают управление самой новой найденной версии `claude` с прокси и флагами отключения телеметрии из `~/.claude/settings.json`.

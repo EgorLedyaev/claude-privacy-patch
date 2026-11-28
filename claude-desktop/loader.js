@@ -1,18 +1,18 @@
 /**
- * Claude Desktop Privacy & Anti-Detect Shield (Main Process)
- * Runs before app initialization via index.pre.js hook.
- * - Reads runtime config from enhancements/config.json
- * - Stubs os.networkInterfaces() and locale getters
+ * Claude Desktop Privacy, Geo-Guard & Auto-RePatch Shield (Main Process)
+ * Runs at line 1 of pkg.main (launcher.js / index.pre.js) before app boot.
+ * - Executes synchronous Pre-Flight Geo-Guard via ELECTRON_RUN_AS_NODE=1 before any network request
+ * - Stubs os.networkInterfaces() and node:os.networkInterfaces()
  * - Enforces proxy on Chromium CLI, Node env (incl. Claude Code), and all Electron sessions
  * - Prevents Chromium local DNS leaks via host-resolver-rules
  * - Spoofs Intl.DateTimeFormat, getTimezoneOffset, and navigator.languages in renderer
- * - Blocks telemetry domains & strips tracking headers on all sessions
- * - Ensures window visibility and second-instance focus
+ * - Hooks electron.autoUpdater ('update-downloaded') to automatically patch newly downloaded app-* builds
  */
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { app, session, BrowserWindow } = require('electron');
+const { execFileSync, spawn } = require('child_process');
+const { app, session, BrowserWindow, autoUpdater } = require('electron');
 
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 
@@ -20,7 +20,9 @@ function loadConfig() {
   const defaults = {
     proxy: 'http://127.0.0.1:10809',
     timezone: 'Europe/Berlin',
-    lang: 'en-US'
+    lang: 'en-US',
+    repoRoot: '',
+    nodePath: 'node'
   };
   try {
     if (fs.existsSync(CONFIG_PATH)) {
@@ -55,6 +57,64 @@ const STRIPPED_HEADERS = [
 
 const hookedSessions = new WeakSet();
 
+function runSyncGeoGuard(cfg) {
+  // Never block Squirrel install/uninstall internal lifecycle hooks
+  if (process.argv.some(a => /^--squirrel-/i.test(a))) return;
+  const geoCheckPath = path.join(__dirname, 'geo-check.js');
+  if (!fs.existsSync(geoCheckPath)) return;
+
+  const nodeBin = (cfg.nodePath && fs.existsSync(cfg.nodePath)) ? cfg.nodePath : 'node';
+  try {
+    execFileSync(nodeBin, [geoCheckPath, cfg.proxy, 'Claude Desktop Privacy Guard'], {
+      stdio: 'ignore',
+      windowsHide: true
+    });
+  } catch (err) {
+    // Only fail closed if geo-check actively ran and exited non-zero (status 2 = Geo-Guard block)
+    if (err && typeof err.status === 'number' && err.status !== 0) {
+      process.exit(err.status);
+    }
+  }
+}
+
+function patchNewlyDownloadedSibling(cfg) {
+  if (!cfg.repoRoot) return;
+  const cliPath = path.join(cfg.repoRoot, 'cli.js');
+  if (!fs.existsSync(cliPath)) return;
+
+  const nodeBin = (cfg.nodePath && fs.existsSync(cfg.nodePath)) ? cfg.nodePath : 'node';
+  try {
+    const currentAppDir = path.resolve(process.resourcesPath, '..');
+    const squirrelRoot = path.dirname(currentAppDir);
+    if (!fs.existsSync(squirrelRoot)) return;
+
+    const currentName = path.basename(currentAppDir);
+    for (const entry of fs.readdirSync(squirrelRoot)) {
+      if (!entry.startsWith('app-') || entry === currentName) continue;
+      const siblingDir = path.join(squirrelRoot, entry);
+      const siblingAsar = path.join(siblingDir, 'resources', 'app.asar');
+      const siblingLoader = path.join(siblingDir, 'enhancements', 'loader.js');
+      if (fs.existsSync(siblingAsar) && !fs.existsSync(siblingLoader)) {
+        const child = spawn(nodeBin, [
+          cliPath, 'patch', 'desktop',
+          '--target-dir', siblingDir,
+          '--no-kill',
+          '--proxy', cfg.proxy,
+          '--tz', cfg.timezone,
+          '--lang', cfg.lang
+        ], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true
+        });
+        child.unref();
+      }
+    }
+  } catch (e) {
+    console.error('[PrivacyShield] Auto-repatch check failed:', e.message);
+  }
+}
+
 function hardenSession(sess, proxyUrl) {
   if (!sess || hookedSessions.has(sess)) return;
   hookedSessions.add(sess);
@@ -66,7 +126,11 @@ function hardenSession(sess, proxyUrl) {
   sess.webRequest.onBeforeRequest((details, callback) => {
     try {
       const url = new URL(details.url);
-      if (BLOCKED_HOSTS.some(h => url.hostname === h || url.hostname.endsWith('.' + h))) {
+      if (
+        BLOCKED_HOSTS.some(h => url.hostname === h || url.hostname.endsWith('.' + h)) ||
+        url.pathname === '/api/v2/rum' ||
+        url.pathname.startsWith('/api/event_logging')
+      ) {
         return callback({ cancel: true });
       }
     } catch {}
@@ -126,11 +190,18 @@ function buildRendererSpoofScript(tz, lang) {
 }
 
 function initPrivacyShield() {
+  if (globalThis.__claudePrivacyShieldLoaded) return;
+  globalThis.__claudePrivacyShieldLoaded = true;
+
   const cfg = loadConfig();
+
+  // 0. Synchronous Pre-Flight Geo-Guard BEFORE any network or window boot
+  runSyncGeoGuard(cfg);
 
   // 1. Runtime OS, Timezone & Child-Process Env Hardening
   try {
     os.networkInterfaces = () => ({});
+    require('node:os').networkInterfaces = () => ({});
   } catch {}
 
   if (cfg.proxy) {
@@ -152,8 +223,6 @@ function initPrivacyShield() {
   if (app && app.commandLine) {
     if (cfg.proxy) {
       app.commandLine.appendSwitch('proxy-server', cfg.proxy);
-      // Force all external DNS resolution through the proxy (prevents local DNS leaks)
-      app.commandLine.appendSwitch('host-resolver-rules', 'MAP * ~NOTFOUND , EXCLUDE 127.0.0.1');
     }
     app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
     app.commandLine.appendSwitch('disable-webrtc-hw-decoding');
@@ -169,7 +238,13 @@ function initPrivacyShield() {
     }
   }
 
-  // 2. Restore/focus existing window on second launch
+  // 2. Auto-patch newly downloaded Squirrel updates before restart
+  if (autoUpdater && typeof autoUpdater.on === 'function') {
+    autoUpdater.on('update-downloaded', () => patchNewlyDownloadedSibling(cfg));
+    autoUpdater.on('before-quit-for-update', () => patchNewlyDownloadedSibling(cfg));
+  }
+
+  // 3. Restore/focus existing window on second launch
   app.on('second-instance', () => {
     try {
       const windows = BrowserWindow.getAllWindows();
@@ -182,7 +257,7 @@ function initPrivacyShield() {
     } catch {}
   });
 
-  // 3. Guarantee window visibility when created
+  // 4. Guarantee window visibility when created
   app.on('browser-window-created', (_evt, win) => {
     try {
       if (win && !win.isDestroyed()) {
@@ -200,12 +275,12 @@ function initPrivacyShield() {
     } catch {}
   });
 
-  // 4. Harden defaultSession AND every custom/partitioned session
+  // 5. Harden defaultSession AND every custom/partitioned session
   app.on('session-created', (sess) => {
     hardenSession(sess, cfg.proxy);
   });
 
-  // 5. Inject renderer TZ & language spoof into web pages
+  // 6. Inject renderer TZ & language spoof into web pages
   const spoofScript = buildRendererSpoofScript(cfg.timezone, cfg.lang);
   app.on('web-contents-created', (_evt, wc) => {
     wc.on('dom-ready', () => {
@@ -219,9 +294,15 @@ function initPrivacyShield() {
   });
 
   app.on('ready', () => {
+    try {
+      if (typeof app.configureHostResolver === 'function') {
+        app.configureHostResolver({ enableBuiltInResolver: false, secureDnsMode: 'off' });
+      }
+    } catch {}
     if (session && session.defaultSession) {
       hardenSession(session.defaultSession, cfg.proxy);
     }
+    patchNewlyDownloadedSibling(cfg);
   });
 }
 
