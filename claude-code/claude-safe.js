@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Cross-Platform Geo-Guarded Claude Code CLI Wrapper (claude-safe)
- * Verifies proxy + non-RU/BY egress IP and resolves the latest claude binary
- * across Windows, macOS, and Linux before launching.
+ * Cross-Platform Geo-Guarded Claude Code CLI Wrapper (claude / claude-safe)
+ * Verifies proxy + non-RU/BY egress IP and enforces privacy env vars without
+ * polluting stdout (safe for JSON/piped usage).
  */
 const fs = require('fs');
 const path = require('path');
@@ -10,6 +10,7 @@ const os = require('os');
 const { spawnSync } = require('child_process');
 const { verifyEgress } = require('./geo-guard');
 const { findClaudeCodeExe } = require('./platform');
+const { DEFAULT_PROXY, DEFAULT_TIMEZONE, getClaudeCodePrivacyEnv } = require('./env-presets');
 
 function getConfiguredSettings() {
   try {
@@ -22,10 +23,18 @@ function getConfiguredSettings() {
   return {};
 }
 
+function shouldSuppressBanner(args) {
+  return args.some(a =>
+    ['-p', '--print', '--output-format', '--version', '-v', '--help', '-h', 'mcp'].includes(a) ||
+    a.startsWith('--output-format=')
+  );
+}
+
 async function main() {
+  const args = process.argv.slice(2);
   const cfgEnv = getConfiguredSettings();
-  const proxy = cfgEnv.HTTPS_PROXY || cfgEnv.HTTP_PROXY || process.env.HTTPS_PROXY || process.env.HTTP_PROXY || 'http://127.0.0.1:10809';
-  const tz = cfgEnv.TZ || 'Europe/Berlin';
+  const proxy = cfgEnv.HTTPS_PROXY || cfgEnv.HTTP_PROXY || process.env.HTTPS_PROXY || process.env.HTTP_PROXY || DEFAULT_PROXY;
+  const tz = cfgEnv.TZ || DEFAULT_TIMEZONE;
 
   const check = await verifyEgress(proxy);
   if (!check.ok) {
@@ -39,21 +48,15 @@ async function main() {
     process.exit(1);
   }
 
-  console.log(`\x1b[32m[claude-safe]\x1b[0m Egress verified: ${check.ip} (${check.country}) via ${proxy}`);
+  if (process.stderr.isTTY && !shouldSuppressBanner(args)) {
+    process.stderr.write(`\x1b[32m[claude-safe]\x1b[0m Egress verified: ${check.ip} (${check.country}) via ${proxy}\n`);
+  }
 
-  const res = spawnSync(exe, process.argv.slice(2), {
+  const res = spawnSync(exe, args, {
     stdio: 'inherit',
     env: {
       ...process.env,
-      HTTP_PROXY: proxy,
-      HTTPS_PROXY: proxy,
-      NO_PROXY: 'localhost,127.0.0.1,::1',
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
-      DISABLE_TELEMETRY: '1',
-      DISABLE_ERROR_REPORTING: '1',
-      DISABLE_AUTOUPDATER: '1',
-      DISABLE_BUG_COMMAND: '1',
-      TZ: tz
+      ...getClaudeCodePrivacyEnv({ proxy, tz })
     }
   });
   process.exit(res.status ?? 0);

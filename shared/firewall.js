@@ -6,7 +6,12 @@
 const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
-const { PLATFORM, getDesktopTarget, getSciencePaths, findClaudeCodeExe } = require('./platform');
+const {
+  PLATFORM,
+  getDesktopTarget,
+  getSciencePaths,
+  findAllClaudeCodeExes
+} = require('./platform');
 
 const RULE_PREFIX = 'ClaudePrivacyPatch_BlockUDP_';
 
@@ -19,24 +24,40 @@ function isAdmin() {
 
 function getTargetBinaries() {
   const bins = [];
+  const seen = new Set();
+  const addBin = (name, exe) => {
+    if (!exe || !fs.existsSync(exe)) return;
+    const norm = path.resolve(exe).toLowerCase();
+    if (seen.has(norm)) return;
+    seen.add(norm);
+    bins.push({ name, exe: path.resolve(exe) });
+  };
+
   const dt = getDesktopTarget();
-  if (fs.existsSync(dt.exePath)) bins.push({ name: 'Desktop', exe: dt.exePath });
+  addBin('Desktop', dt.exePath);
+  if (PLATFORM === 'win32' && dt.stubExe) {
+    addBin('DesktopStub', dt.stubExe);
+  }
+  for (const helper of ['chrome-native-host.exe', 'claude-ssh-broker.exe', 'claude-ssh-proxy.exe']) {
+    addBin(`Desktop_${helper.replace(/\.exe$/i, '')}`, path.join(dt.dir, 'resources', helper));
+  }
 
   const sp = getSciencePaths();
-  if (fs.existsSync(sp.exePath)) bins.push({ name: 'Science', exe: sp.exePath });
-
+  addBin('Science', sp.exePath);
   if (PLATFORM === 'win32') {
     const electronBase = path.join(sp.scienceDir, 'electron');
     if (fs.existsSync(electronBase)) {
       for (const v of fs.readdirSync(electronBase)) {
-        const exe = path.join(electronBase, v, 'claude-science.exe');
-        if (fs.existsSync(exe)) bins.push({ name: `ScienceElectron_${v}`, exe });
+        addBin(`ScienceElectron_${v}`, path.join(electronBase, v, 'claude-science.exe'));
       }
     }
   }
 
-  const codeExe = findClaudeCodeExe();
-  if (codeExe && fs.existsSync(codeExe)) bins.push({ name: 'ClaudeCode', exe: codeExe });
+  const codeBins = findAllClaudeCodeExes();
+  codeBins.forEach((entry, idx) => {
+    addBin(`ClaudeCode_${idx + 1}`, entry.path);
+  });
+
   return bins;
 }
 
@@ -78,9 +99,14 @@ function enableFirewall(elevateIfNeeded = false) {
     return false;
   }
 
+  // Clear older rules first so stale versioned rules never accumulate
+  const existing = getFirewallStatus();
+  for (const oldRule of existing.rules) {
+    try { execSync(`netsh advfirewall firewall delete rule name="${oldRule}"`, { stdio: 'ignore' }); } catch {}
+  }
+
   for (const b of bins) {
     const ruleName = `${RULE_PREFIX}${b.name}`;
-    try { execSync(`netsh advfirewall firewall delete rule name="${ruleName}"`, { stdio: 'ignore' }); } catch {}
     execSync(
       `netsh advfirewall firewall add rule name="${ruleName}" dir=out action=block program="${b.exe}" protocol=UDP enable=yes`,
       { stdio: 'ignore' }

@@ -1,6 +1,5 @@
 /**
- * Standalone synchronous-exit helper invoked by Electron loader.js via ELECTRON_RUN_AS_NODE=1
- * Usage: node geo-check.js [proxyUrl] [title]
+ * Cross-platform blocking alert popup + standalone Geo-Guard pre-flight check.
  */
 const { execFileSync } = require('child_process');
 const { verifyEgress } = require('./geo-guard');
@@ -10,11 +9,12 @@ function showBlockingPopup(title, message) {
     if (process.platform === 'win32') {
       const safeTitle = String(title).replace(/'/g, "''");
       const safeMsg = String(message).replace(/'/g, "''");
+      const psScript = `Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('${safeMsg}', '${safeTitle}', 'OK', 'Error') | Out-Null`;
+      const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
       execFileSync('powershell.exe', [
         '-NoProfile',
         '-WindowStyle', 'Hidden',
-        '-Command',
-        `Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('${safeMsg}', '${safeTitle}', 'OK', 'Error') | Out-Null`
+        '-EncodedCommand', encoded
       ], { stdio: 'ignore' });
       return;
     }
@@ -41,4 +41,8 @@ async function main() {
   process.exit(2);
 }
 
-main();
+if (require.main === module) {
+  main();
+}
+
+module.exports = { showBlockingPopup };

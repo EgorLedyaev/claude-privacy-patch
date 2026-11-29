@@ -1,5 +1,8 @@
+disable_telemetry = true
+
 [network]
 proxy = "http://127.0.0.1:10809"
+no_proxy = "localhost,127.0.0.1,::1"
 
 [update]
 auto_update = false

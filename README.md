@@ -1,17 +1,16 @@
-# Claude Privacy & Anti-Detect Patch v3.0 (Windows / macOS / Linux)
+# Claude Privacy & Anti-Detect Patch v3.1 (Windows / macOS / Linux)
 
-Кроссплатформенная утилита для **in-place защиты** (не только через ярлыки, но и при запуске из Поиска, Пуска, терминала или по диплинку) **Claude Desktop**, **Claude Science** и **Claude Code CLI** под сплит-роутинг (`v2raytun` / `sing-box` / `nekoray` без системного VPN):
+Кроссплатформенная утилита для **in-place защиты** **Claude Desktop**, **Claude Science** и **Claude Code CLI** под сплит-роутинг (`v2raytun` / `sing-box` / `nekoray` без системного VPN): запуск из Поиска ОС, Пуска, терминала или по диплинку идёт через Geo-Guard и изолированный прокси:
 
-- **In-Place патчинг основного клиента (Claude Desktop)**:
-  - Патчит непосредственно установленный Squirrel-каталог `%LOCALAPPDATA%\AnthropicClaude\app-*` (или `Claude.app` на macOS / директорию Linux), а также унифицирует **Пуск**, **Рабочий стол**, **App Paths**, **`claude://`** и **ChromeNativeHost** — никаких непатченных дублей в Поиске ОС.
-  - **Встроенный Geo-Guard внутри `claude.exe` (`loader.js` + `geo-check.js`)**: синхронно проверяет прокси (`127.0.0.1:10809`) и реальный egress IP/страну **до** открытия окна и первого сетевого пакета, даже при прямом запуске бинарника.
-  - **Работающая кнопка Update + автоперенакат патчей**: отключает блокировку `disableAutoUpdates` для Squirrel-установки и перехватывает `autoUpdater.on('update-downloaded')` — свежескачанная папка `app-*` патчится в фоне ещё **до** нажатия «Restart to Update».
-  - **Очистка `compile-cache` (.jsc)** внутри `app.asar` и динамический хук точки входа (`launcher.js` / `index.pre.js`).
-- **Перехват всех точек запуска Claude Science**:
-  - Нативный `~/.claude-science/config.toml` + `auto_update = false` + Geo-Guarded ярлыки **Рабочего стола и меню Пуск** + обёртка `claude-science` в `~/.local/bin/` с приоритетом в `PATH`.
-- **Перехват `claude` в терминале для Claude Code CLI**:
-  - Устанавливает `claude` / `claude.cmd` и `claude-safe` в `~/.local/bin/` **в начало пользовательского `PATH`** — при вызове обычной команды `claude` запускается Geo-Guard, прокси, `TZ`, отключение телеметрии и самая свежая версия бинарника.
-- **Полная сетевая изоляция**: `app.configureHostResolver({ enableBuiltInResolver: false, secureDnsMode: 'off' })` + `--proxy-server`, `disable_non_proxied_udp` (WebRTC), JS-спуфинг `Intl.DateTimeFormat` / `getTimezoneOffset` / `navigator.languages`, перехват всех Electron-сессий (`session-created` + `defaultSession`), блокировка Sentry/Datadog/Statsig/GrowthBook (`/api/v2/rum`, `/api/event_logging`) и вырезание `anthropic-device-id` / `ant-did`.
+- **In-Place патчинг Claude Desktop**:
+  - Патчит непосредственно установленный Squirrel-каталог `%LOCALAPPDATA%\AnthropicClaude\app-*` (или `Claude.app` на macOS / директорию Linux), унифицирует **Пуск**, **Рабочий стол**, **App Paths**, **`claude://`** и **ChromeNativeHost**.
+  - **Синхронный Pre-Flight Geo-Guard (`loader.js` → `geo-check.js`)**: проверяет прокси (`127.0.0.1:10809`) и egress IP/страну (`RU`/`BY` блокируются) до открытия окна и первого сетевого пакета.
+  - **Self-Patching AutoUpdater**: сохраняет работу кнопки Update для Squirrel и перехватывает `update-downloaded` + `before-quit-for-update` с lock-синхронизацией до перезапуска.
+  - **Защита сессий и document-start спуфинг (`preload-spoof.js`)**: блокирует все 7 доменов Datadog RUM, Sentry, Statsig, GrowthBook, Segment и пути `/api/v2/rum`, `/api/event_logging/*`, `/v1/rgstr`; перехватывает `session.setProxy()` (чтобы внутренние партиции вроде `cowork-vm-pac-fetch` не откатывались в `direct`, сохраняя офлайн-blackhole `255.255.255.255:9`); нормализует `Accept-Language`; спуфит `Intl.DateTimeFormat`, `getTimezoneOffset`, `navigator.language(s)` до загрузки DOM; чистит `preferences.remoteToolsDeviceName` и `preferences.errorReportsToIntakeLatched` в `claude_desktop_config.json`.
+- **Claude Science (`~/.claude-science/config.toml` + шимы)**:
+  - Записывает **top-level** `disable_telemetry = true` (до секций `[network]`/`[update]`/`[conda]`), отключает `operon.sentry.gate` через `DO_NOT_TRACK=1`, `OPERON_DISABLE_TELEMETRY=1`, `OPERON_DISABLE_NONESSENTIAL_TRAFFIC=1`, перехватывает ярлыки и команду `claude-science` из `~/.claude-privacy/bin/`.
+- **Claude Code CLI (`~/.claude/settings.json` + `~/.claude.json` + шимы)**:
+  - Задаёт полный набор официальных флагов (`DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`, `DISABLE_GROWTHBOOK`, `DISABLE_AUTOUPDATER`, `DISABLE_UPDATES`, `DISABLE_UPGRADE_COMMAND`, `DISABLE_BUG_COMMAND`, `DISABLE_FEEDBACK_COMMAND`, `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `DO_NOT_TRACK`), прописывает прокси и `TZ`, ставит `autoUpdates: false`, выносит `claude` / `claude-safe` в `~/.claude-privacy/bin/` первым в `PATH` (не конфликтует с нативным `~/.local/bin/claude.exe` по `PATHEXT`) и сохраняет `stdout` чистым для JSON/CLI-пайплайнов.
 
 ---
 
@@ -22,15 +21,15 @@ npm install
 node cli.js patch all
 node cli.js doctor
 ```
-*(Для Windows перед этим рекомендуется установить стандартный `.exe`-инсталлятор `Anthropic.Claude` через `winget install Anthropic.Claude` и удалить Microsoft Store MSIX-пакет при наличии, чтобы в Поиске Windows не оставался заблокированный Store-дубликат.)*
 
 ---
 
 ## Команды CLI
 
 ```text
-node cli.js patch  <desktop|science|code|all> [--sync] [--no-kill] [--lock-updates] [--proxy URL] [--tz TZ] [--lang LANG]
+node cli.js patch  <desktop|science|code|all> [--sync] [--no-kill] [--lock-updates] [--reset-ids] [--proxy URL] [--tz TZ] [--lang LANG]
 node cli.js update <desktop|science|code|all> [--proxy URL] [--tz TZ] [--lang LANG]
-node cli.js doctor                             Полный аудит (Fuses, ASAR, compile-cache, PATH, ярлыки, Egress IP)
+node cli.js doctor                             Полный аудит (Fuses, ASAR, Preloads, Policies, Shortcuts, PATH, Egress IP)
 node cli.js firewall <enable|disable|status> [--elevate]
+npm test                                       Запуск unit-тестов (geo-guard, env-presets, preload-spoof, hooks)
 ```

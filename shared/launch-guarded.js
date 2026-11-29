@@ -5,38 +5,9 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { spawn, execFileSync } = require('child_process');
+const { spawn } = require('child_process');
 const { verifyEgress } = require('./geo-guard');
-
-function showErrorPopup(title, message) {
-  try {
-    if (process.platform === 'win32') {
-      const safeTitle = String(title).replace(/'/g, "''");
-      const safeMsg = String(message).replace(/'/g, "''");
-      execFileSync('powershell.exe', [
-        '-NoProfile',
-        '-WindowStyle', 'Hidden',
-        '-Command',
-        `Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('${safeMsg}', '${safeTitle}', 'OK', 'Error') | Out-Null`
-      ], { stdio: 'ignore' });
-      return;
-    }
-    if (process.platform === 'darwin') {
-      const safeTitle = String(title).replace(/"/g, '\\"');
-      const safeMsg = String(message).replace(/"/g, '\\"');
-      execFileSync('osascript', ['-e', `display alert "${safeTitle}" message "${safeMsg}" as critical`], { stdio: 'ignore' });
-      return;
-    }
-    try {
-      execFileSync('zenity', ['--error', '--title', title, '--text', message], { stdio: 'ignore' });
-      return;
-    } catch {}
-    try {
-      execFileSync('notify-send', ['-u', 'critical', title, message], { stdio: 'ignore' });
-    } catch {}
-  } catch {}
-  console.error(`[${title}] ${message}`);
-}
+const { showBlockingPopup } = require('./geo-check');
 
 async function tryAutoSyncDesktop(repoDir, proxyUrl) {
   if (!repoDir || !fs.existsSync(path.join(repoDir, 'claude-desktop', 'patch-desktop.js'))) return;
@@ -92,7 +63,7 @@ async function main() {
 
   const check = await verifyEgress(proxy);
   if (!check.ok) {
-    showErrorPopup(title, `Launch blocked by Privacy Guard:\n\n${check.message}`);
+    showBlockingPopup(title, `Launch blocked by Privacy Guard:\n\n${check.message}`);
     process.exit(2);
   }
 
@@ -104,6 +75,7 @@ async function main() {
     cwd: cwd || undefined,
     detached: true,
     stdio: 'ignore',
+    windowsHide: false,
     env: { ...process.env, ...extraEnv }
   });
   child.unref();

@@ -1,0 +1,291 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const https = require('node:https');
+const net = require('node:net');
+const Module = require('node:module');
+const vm = require('node:vm');
+const crypto = require('node:crypto');
+
+const envPresets = require('../shared/env-presets');
+const geoGuard = require('../shared/geo-guard');
+const platform = require('../shared/platform');
+const preloadSpoof = require('../claude-desktop/preload-spoof');
+const { injectPrivacyLoaderHook } = require('../claude-desktop/patch-desktop');
+
+function makeSelfSignedCert(domains) {
+  const derLen = (n) => {
+    if (n < 128) return Buffer.from([n]);
+    const bytes = [];
+    let v = n;
+    while (v > 0) { bytes.unshift(v & 0xff); v >>= 8; }
+    return Buffer.from([0x80 | bytes.length, ...bytes]);
+  };
+  const tlv = (tag, ...parts) => {
+    const body = Buffer.concat(parts);
+    return Buffer.concat([Buffer.from([tag]), derLen(body.length), body]);
+  };
+  const seq = (...p) => tlv(0x30, ...p);
+  const set = (...p) => tlv(0x31, ...p);
+  const intBuf = (buf) => tlv(0x02, buf[0] & 0x80 ? Buffer.concat([Buffer.from([0]), buf]) : buf);
+  const bitStr = (buf) => tlv(0x03, Buffer.concat([Buffer.from([0]), buf]));
+  const oid = (...nums) => {
+    const out = [nums[0] * 40 + nums[1]];
+    for (let i = 2; i < nums.length; i++) {
+      let v = nums[i];
+      const tmp = [v & 0x7f];
+      while ((v >>= 7) > 0) tmp.unshift((v & 0x7f) | 0x80);
+      out.push(...tmp);
+    }
+    return tlv(0x06, Buffer.from(out));
+  };
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const spki = publicKey.export({ type: 'spki', format: 'der' });
+  const algSha256Ecdsa = seq(oid(1, 2, 840, 10045, 4, 3, 2));
+  const cn = seq(set(seq(oid(2, 5, 4, 3), tlv(0x0c, Buffer.from(domains[0], 'utf8')))));
+  const validity = seq(tlv(0x17, Buffer.from('250101000000Z', 'ascii')), tlv(0x17, Buffer.from('350101000000Z', 'ascii')));
+  const sanExtValue = seq(...domains.map(d => tlv(0x82, Buffer.from(d, 'ascii'))));
+  const extBasic = seq(oid(2, 5, 29, 19), Buffer.from([0x01, 0x01, 0xff]), tlv(0x04, seq(Buffer.from([0x01, 0x01, 0xff]))));
+  const extSan = seq(oid(2, 5, 29, 17), tlv(0x04, sanExtValue));
+  const tbs = seq(
+    tlv(0xa0, intBuf(Buffer.from([2]))),
+    intBuf(crypto.randomBytes(8).map((b, i) => (i === 0 ? (b & 0x7f) || 1 : b))),
+    algSha256Ecdsa,
+    cn,
+    validity,
+    cn,
+    spki,
+    tlv(0xa3, seq(extBasic, extSan))
+  );
+  const sig = crypto.sign('sha256', tbs, privateKey);
+  const certDer = seq(tbs, algSha256Ecdsa, bitStr(sig));
+  return {
+    certPem: `-----BEGIN CERTIFICATE-----\n${certDer.toString('base64').match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----\n`,
+    keyPem: privateKey.export({ type: 'pkcs8', format: 'pem' })
+  };
+}
+
+test('env-presets blocks all 7 Datadog regional intake domains and telemetry paths', () => {
+  const mustBlock = [
+    'https://browser-intake-datadoghq.com/api/v2/rum',
+    'https://browser-intake-us3-datadoghq.com/api/v2/logs',
+    'https://browser-intake-us5-datadoghq.com/api/v2/rum',
+    'https://browser-intake-ap1-datadoghq.com/api/v2/rum',
+    'https://browser-intake-ap2-datadoghq.com/api/v2/rum',
+    'https://browser-intake-datadoghq.eu/api/v2/rum',
+    'https://browser-intake-ddog-gov.com/api/v2/rum',
+    'https://o1158394.ingest.us.sentry.io/api/4507368973008896/envelope/',
+    'https://claude.ai/api/v2/rum',
+    'https://api.anthropic.com/api/event_logging/v2/batch',
+    'https://statsigapi.net/v1/initialize',
+    'https://cdn.growthbook.io/api/features/prod'
+  ];
+  for (const u of mustBlock) {
+    assert.equal(envPresets.isBlockedTelemetryUrl(u), true, `Expected blocked: ${u}`);
+  }
+
+  const mustAllow = [
+    'https://claude.ai/api/organizations',
+    'https://api.anthropic.com/v1/messages',
+    'https://assets.claude.ai/bundle.js',
+    'https://accounts.google.com/o/oauth2/v2/auth',
+    'https://login.microsoftonline.com/common/oauth2/v2.0/authorize'
+  ];
+  for (const u of mustAllow) {
+    assert.equal(envPresets.isBlockedTelemetryUrl(u), false, `Expected allowed: ${u}`);
+  }
+});
+
+test('env-presets includes all required suppression flags for Code and Science', () => {
+  const codeEnv = envPresets.getClaudeCodePrivacyEnv({ proxy: 'http://127.0.0.1:10809', tz: 'Europe/Berlin' });
+  for (const k of [
+    'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY', 'no_proxy',
+    'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'DISABLE_TELEMETRY', 'DISABLE_ERROR_REPORTING',
+    'DISABLE_GROWTHBOOK', 'DISABLE_AUTOUPDATER', 'DISABLE_UPDATES', 'DISABLE_UPGRADE_COMMAND',
+    'DISABLE_BUG_COMMAND', 'DISABLE_FEEDBACK_COMMAND', 'CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY', 'DO_NOT_TRACK', 'TZ'
+  ]) {
+    assert.ok(codeEnv[k], `Missing ${k} in Code env`);
+  }
+
+  const sciEnv = envPresets.getSciencePrivacyEnv({ proxy: 'http://127.0.0.1:10809', tz: 'Europe/Berlin' });
+  assert.equal(sciEnv.OPERON_DISABLE_TELEMETRY, '1');
+  assert.equal(sciEnv.OPERON_DISABLE_NONESSENTIAL_TRAFFIC, '1');
+  assert.equal(sciEnv.DO_NOT_TRACK, '1');
+});
+
+test('preload-spoof produces valid JS and spoofs navigator + Intl + Date offset cleanly', () => {
+  const generated = preloadSpoof.buildPreloadFileContent('America/New_York', 'en-GB');
+  assert.doesNotThrow(() => new vm.Script(generated));
+
+  const sandbox = { window: {}, navigator: {}, Intl, Date, Object };
+  sandbox.window = sandbox;
+  vm.runInNewContext(preloadSpoof.buildRendererSpoofScript('America/New_York', 'en-GB'), sandbox);
+
+  assert.equal(sandbox.navigator.language, 'en-GB');
+  assert.deepEqual([...sandbox.navigator.languages], ['en-GB', 'en']);
+  const opts = new sandbox.Intl.DateTimeFormat().resolvedOptions();
+  assert.equal(opts.timeZone, 'America/New_York');
+  const janOffset = new sandbox.Date('2026-01-15T12:00:00Z').getTimezoneOffset();
+  assert.equal(janOffset, 300);
+});
+
+test('injectPrivacyLoaderHook supports double quotes, single quotes, no quotes, and stays idempotent', () => {
+  const a = injectPrivacyLoaderHook('"use strict";console.log(1);');
+  assert.equal(a.injected, true);
+  assert.ok(a.src.startsWith('"use strict";'));
+  assert.ok(a.src.includes('enhancements'));
+
+  const a2 = injectPrivacyLoaderHook(a.src);
+  assert.equal(a2.injected, false);
+
+  const b = injectPrivacyLoaderHook("'use strict';console.log(1);");
+  assert.equal(b.injected, true);
+  assert.ok(b.src.startsWith("'use strict';"));
+
+  const c = injectPrivacyLoaderHook('console.log(1);');
+  assert.equal(c.injected, true);
+  assert.ok(c.src.includes('loader.js'));
+});
+
+test('platform helpers handle versions and dedicated shim directory cleanly', () => {
+  assert.equal(platform.compareVersions('6.28899.6', '6.28899.5'), 1);
+  assert.equal(platform.compareVersions('6.28899.6', '6.29000.0'), -1);
+  assert.equal(platform.compareVersions('v2.1.308', '2.1.308'), 0);
+  const normalizedShim = platform.getShimDir().replace(/\\/g, '/');
+  assert.ok(normalizedShim.endsWith('/.claude-privacy/bin'), `Unexpected shim dir: ${normalizedShim}`);
+});
+
+test('loader hardenSession prevents direct proxy bypass while preserving 255.255.255.255:9 blackhole', async () => {
+  const origLoad = Module._load;
+  const events = {};
+  const fakeElectron = {
+    app: {
+      commandLine: { appendSwitch() {} },
+      on(ev, fn) { (events[ev] ||= []).push(fn); }
+    },
+    session: { defaultSession: null },
+    BrowserWindow: { getAllWindows: () => [] },
+    autoUpdater: { on() {} }
+  };
+
+  Module._load = function (request, parent, isMain) {
+    if (request === 'electron') return fakeElectron;
+    return origLoad.apply(this, arguments);
+  };
+
+  try {
+    const loaderPath = require.resolve('../claude-desktop/loader.js');
+    delete require.cache[loaderPath];
+    const initPrivacyShield = require('../claude-desktop/loader.js');
+
+    const recordedProxyCalls = [];
+    let beforeReqCb = null;
+    let beforeSendCb = null;
+    const fakeSess = {
+      setProxy: async (cfg) => { recordedProxyCalls.push(cfg); },
+      webRequest: {
+        onBeforeRequest(cb) { beforeReqCb = cb; },
+        onBeforeSendHeaders(cb) { beforeSendCb = cb; }
+      }
+    };
+
+    initPrivacyShield();
+    for (const fn of events['session-created'] || []) fn(fakeSess);
+
+    // Caller tries to set mode: 'direct' (like cowork-vm-pac-fetch) -> forced back to fixed proxy
+    await fakeSess.setProxy({ mode: 'direct' });
+    assert.equal(recordedProxyCalls.at(-1).mode, 'fixed_servers');
+    assert.equal(recordedProxyCalls.at(-1).proxyRules, 'http://127.0.0.1:10809');
+
+    // Intentional blackhole sandbox -> preserved
+    await fakeSess.setProxy({ mode: 'fixed_servers', proxyRules: 'http://255.255.255.255:9' });
+    assert.equal(recordedProxyCalls.at(-1).proxyRules, 'http://255.255.255.255:9');
+
+    // Request blocker + header stripper
+    let reqVerdict;
+    beforeReqCb({ url: 'https://browser-intake-us5-datadoghq.com/api/v2/rum' }, v => { reqVerdict = v; });
+    assert.equal(reqVerdict.cancel, true);
+
+    let sentHeaders;
+    beforeSendCb({
+      requestHeaders: {
+        'anthropic-device-id': 'leak',
+        'Accept-Language': 'ru-RU,ru;q=0.9',
+        'X-Custom': 'ok'
+      }
+    }, v => { sentHeaders = v.requestHeaders; });
+    assert.equal(sentHeaders['anthropic-device-id'], undefined);
+    assert.equal(sentHeaders['Accept-Language'], 'en-US,en;q=0.9');
+    assert.equal(sentHeaders['X-Custom'], 'ok');
+  } finally {
+    Module._load = origLoad;
+    delete globalThis.__claudePrivacyShieldLoaded;
+  }
+});
+
+test('geo-guard rejects invalid URLs and unreachable ports', async () => {
+  const badUrl = await geoGuard.verifyEgress('not-a-url');
+  assert.equal(badUrl.ok, false);
+  assert.equal(badUrl.reason, 'invalid_proxy_url');
+
+  const tmpSrv = net.createServer();
+  await new Promise(r => tmpSrv.listen(0, '127.0.0.1', r));
+  const deadPort = tmpSrv.address().port;
+  await new Promise(r => tmpSrv.close(r));
+
+  const closed = await geoGuard.verifyEgress(`http://127.0.0.1:${deadPort}`);
+  assert.equal(closed.ok, false);
+  assert.equal(closed.reason, 'proxy_unreachable');
+});
+
+test('geo-guard decodes chunked TLS-over-CONNECT responses, blocks RU, and allows NL', async () => {
+  const { certPem, keyPem } = makeSelfSignedCert(['ipapi.co', 'ipinfo.io']);
+  let countryReply = 'RU';
+  let mockHttpsHits = 0;
+
+  const httpsSrv = https.createServer({ key: keyPem, cert: certPem }, (_req, res) => {
+    mockHttpsHits += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Transfer-Encoding': 'chunked' });
+    res.write('{"ip":"185.10.');
+    setTimeout(() => {
+      res.end(`20.30","country_code":"${countryReply}","country":"${countryReply}","org":"TestISP"}`);
+    }, 10);
+  });
+  await new Promise(r => httpsSrv.listen(0, '127.0.0.1', r));
+  const httpsPort = httpsSrv.address().port;
+
+  const proxySrv = http.createServer((_req, res) => res.end('ok'));
+  proxySrv.on('connect', (_req, clientSocket) => {
+    const upstream = net.connect(httpsPort, '127.0.0.1', () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    upstream.on('error', () => clientSocket.destroy());
+    clientSocket.on('error', () => upstream.destroy());
+  });
+  await new Promise(r => proxySrv.listen(0, '127.0.0.1', r));
+  const proxyPort = proxySrv.address().port;
+
+  try {
+    const blocked = await geoGuard.verifyEgress(`http://127.0.0.1:${proxyPort}`, {
+      tlsOptions: { ca: certPem }
+    });
+    assert.equal(mockHttpsHits, 1, 'verifyEgress must hit the tunneled mock server directly via CONNECT');
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.reason, 'blocked_country');
+    assert.equal(blocked.country, 'RU');
+
+    countryReply = 'NL';
+    const allowed = await geoGuard.verifyEgress(`http://127.0.0.1:${proxyPort}`, {
+      tlsOptions: { ca: certPem }
+    });
+    assert.equal(mockHttpsHits, 2);
+    assert.equal(allowed.ok, true);
+    assert.equal(allowed.country, 'NL');
+    assert.equal(allowed.ip, '185.10.20.30');
+  } finally {
+    await new Promise(r => proxySrv.close(r));
+    await new Promise(r => httpsSrv.close(r));
+  }
+});

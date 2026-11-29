@@ -15,13 +15,16 @@ const { execSync, spawnSync } = require('child_process');
 const {
   PLATFORM,
   HOME,
-  compareVersions,
-  getDesktopTarget,
+  getShimDir,
+  getFirstUserPathEntry,
+  getWindowsSystemProxyStatus,
   readVersionInDir,
   findDesktopSources,
+  getDesktopTarget,
   getSciencePaths,
   findClaudeCodeExe
 } = require('./shared/platform');
+const { DEFAULT_PROXY, DEFAULT_TIMEZONE, getSciencePrivacyEnv } = require('./shared/env-presets');
 const { patchDesktop } = require('./claude-desktop/patch-desktop');
 const { patchScience } = require('./claude-science/patch-science');
 const { patchCode } = require('./claude-code/patch-code');
@@ -48,24 +51,25 @@ function checkRegValue(keyPath, valueName) {
 
 async function runDoctor() {
   console.log(`=== CLAUDE PRIVACY & ANTI-DETECT DOCTOR (${PLATFORM}) ===\n`);
+  const shimDir = getShimDir();
 
   // 1. OS Enterprise Policies
   console.log('[1] OS Enterprise Policies:');
   if (PLATFORM === 'win32') {
-    for (const hivePath of ['HKCU\\SOFTWARE\\Policies\\Claude', 'HKCU\\SOFTWARE\\Policies\\ClaudeCode']) {
-      const telOk = ['disableEssentialTelemetry', 'disableNonessentialTelemetry', 'disableNonessentialServices']
-        .every(k => checkRegValue(hivePath, k));
-      const updLocked = checkRegValue(hivePath, 'disableAutoUpdates');
-      console.log(`    ${telOk ? '[OK]' : '[MISSING]'} ${hivePath} telemetry=OFF | autoUpdates=${updLocked ? 'LOCKED' : 'ALLOWED'}`);
-    }
+    const deskTel = ['disableEssentialTelemetry', 'disableNonessentialTelemetry', 'disableNonessentialServices']
+      .every(k => checkRegValue('HKCU\\SOFTWARE\\Policies\\Claude', k));
+    const deskUpdLocked = checkRegValue('HKCU\\SOFTWARE\\Policies\\Claude', 'disableAutoUpdates');
+    console.log(`    ${deskTel ? '[OK]' : '[MISSING]'} HKCU\\SOFTWARE\\Policies\\Claude telemetry=OFF | autoUpdates=${deskUpdLocked ? 'LOCKED' : 'ALLOWED'}`);
+
+    const legacyCodeKeys = ['disableEssentialTelemetry', 'disableNonessentialTelemetry', 'disableNonessentialServices', 'disableAutoUpdates']
+      .some(k => checkRegValue('HKCU\\SOFTWARE\\Policies\\ClaudeCode', k));
+    console.log(`    ${legacyCodeKeys ? '[WARN] Stale unused DWORDs present in HKCU\\SOFTWARE\\Policies\\ClaudeCode' : '[OK] ClaudeCode configured natively via ~/.claude/settings.json & ~/.claude.json'}`);
   } else if (PLATFORM === 'darwin') {
-    for (const domain of ['com.anthropic.claudefordesktop', 'com.anthropic.claudecode']) {
-      let ok = false;
-      try {
-        ok = execSync(`defaults read ${domain} disableEssentialTelemetry`, { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim() === '1';
-      } catch {}
-      console.log(`    ${ok ? '[OK]' : '[WARN]'} macOS defaults ${domain}`);
-    }
+    let ok = false;
+    try {
+      ok = execSync('defaults read com.anthropic.claudefordesktop disableEssentialTelemetry', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim() === '1';
+    } catch {}
+    console.log(`    ${ok ? '[OK]' : '[WARN]'} macOS defaults com.anthropic.claudefordesktop`);
   } else {
     console.log('    [INFO] Linux enforces privacy/no-telemetry at runtime via loader.js & env vars.');
   }
@@ -75,18 +79,39 @@ async function runDoctor() {
   const dst = getDesktopTarget();
   const sources = findDesktopSources();
   const loaderPath = path.join(dst.enhancementsDir, 'loader.js');
+  const preloadSpoofPath = path.join(dst.enhancementsDir, 'preload-spoof.js');
+  const envPresetsPath = path.join(dst.enhancementsDir, 'env-presets.js');
   const geoCheckPath = path.join(dst.enhancementsDir, 'geo-check.js');
   const cfgPath = path.join(dst.enhancementsDir, 'config.json');
 
   console.log(`    [INFO] Mode: ${dst.inPlace ? `IN-PLACE (${dst.dir})` : `COPIED (${dst.dir})`}`);
   console.log(`    ${fs.existsSync(dst.exePath) ? '[OK]' : '[MISSING]'} binary (${dst.exePath})`);
-  console.log(`    ${fs.existsSync(loaderPath) && fs.existsSync(geoCheckPath) ? '[OK]' : '[MISSING]'} in-process Geo-Guard + Privacy Shield (loader.js + geo-check.js)`);
+  const shieldOk = fs.existsSync(loaderPath) && fs.existsSync(geoCheckPath) && fs.existsSync(preloadSpoofPath) && fs.existsSync(envPresetsPath);
+  console.log(`    ${shieldOk ? '[OK]' : '[MISSING]'} in-process Geo-Guard + Privacy Shield + Preload Spoof`);
   console.log(`    ${fs.existsSync(cfgPath) ? '[OK]' : '[WARN]'} enhancements/config.json`);
 
   if (PLATFORM === 'win32' && sources.some(s => s.kind === 'msix') && dst.kind === 'squirrel') {
-    console.log('    [WARN] Unpatched Microsoft Store MSIX package also installed (may appear in Windows Search). Remove with: Get-AppxPackage *claude* | Remove-AppxPackage');
+    console.log('    [WARN] Unpatched Microsoft Store MSIX package also installed (may appear in Windows Search).');
   } else if (PLATFORM === 'win32' && dst.kind === 'squirrel') {
     console.log('    [OK] No unpatched Store MSIX duplicate in Windows Search');
+  }
+
+  // Check userData claude_desktop_config.json hygiene
+  const userDataDesktopCfg = PLATFORM === 'win32'
+    ? path.join(process.env.APPDATA || '', 'Claude', 'claude_desktop_config.json')
+    : PLATFORM === 'darwin'
+      ? path.join(HOME, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json')
+      : path.join(HOME, '.config', 'Claude', 'claude_desktop_config.json');
+  if (fs.existsSync(userDataDesktopCfg)) {
+    try {
+      const dcfg = JSON.parse(fs.readFileSync(userDataDesktopCfg, 'utf8'));
+      const prefs = (dcfg && dcfg.preferences) || {};
+      const realHost = os.hostname().toLowerCase();
+      const devName = String(prefs.remoteToolsDeviceName || '').toLowerCase();
+      const cleanHost = !devName || (devName !== realHost && !/^win-[a-z0-9]+$|^desktop-[a-z0-9]+$/i.test(devName));
+      const cleanLatch = prefs.errorReportsToIntakeLatched !== true;
+      console.log(`    ${cleanHost && cleanLatch ? '[OK]' : '[WARN]'} userData claude_desktop_config.json hygiene (hostnameMasked=${cleanHost}, errorIntakeUnlatched=${cleanLatch})`);
+    } catch {}
   }
 
   if (fs.existsSync(dst.exePath)) {
@@ -147,36 +172,56 @@ async function runDoctor() {
   // 3. Claude Science
   console.log('\n[3] Claude Science:');
   const sp = getSciencePaths();
-  const binDir = path.join(HOME, '.local', 'bin');
-  const sciCliShim = path.join(binDir, PLATFORM === 'win32' ? 'claude-science.cmd' : 'claude-science');
-  console.log(`    ${fs.existsSync(sp.configFile) ? '[OK]' : '[MISSING]'} ~/.claude-science/config.toml`);
-  console.log(`    ${fs.existsSync(path.join(sp.progDir, 'launch-guarded.js')) ? '[OK]' : '[MISSING]'} GUI Geo-Guard launcher`);
+  const sciCliShim = path.join(shimDir, PLATFORM === 'win32' ? 'claude-science.cmd' : 'claude-science');
+  let sciTelOff = false;
+  if (fs.existsSync(sp.configFile)) {
+    const rawToml = fs.readFileSync(sp.configFile, 'utf8');
+    // Must appear before any [section] header
+    const firstSec = rawToml.search(/^\s*\[/m);
+    const topBlock = firstSec === -1 ? rawToml : rawToml.slice(0, firstSec);
+    sciTelOff = /^\s*disable_telemetry\s*=\s*true\b/m.test(topBlock);
+  }
+  console.log(`    ${sciTelOff ? '[OK]' : '[WARN]'} ~/.claude-science/config.toml (top-level disable_telemetry = true)`);
+  console.log(`    ${fs.existsSync(path.join(shimDir, 'launch-guarded.js')) ? '[OK]' : '[MISSING]'} GUI Geo-Guard launcher`);
   console.log(`    ${fs.existsSync(sciCliShim) ? '[OK]' : '[MISSING]'} CLI wrapper (${sciCliShim})`);
+
+  if (PLATFORM === 'win32') {
+    const sysProxy = getWindowsSystemProxyStatus();
+    if (sysProxy && !sysProxy.enabled) {
+      console.log('    [INFO] Windows WinINet System Proxy is OFF: Electron 42 OAuth popups rely on global TUN routing (daemon itself uses config.toml proxy).');
+    } else if (sysProxy && sysProxy.enabled) {
+      console.log(`    [OK] Windows WinINet System Proxy enabled (${sysProxy.server})`);
+    }
+  }
 
   // 4. Claude Code CLI
   console.log('\n[4] Claude Code CLI:');
   const codeSettings = path.join(HOME, '.claude', 'settings.json');
-  const codeCliShim = path.join(binDir, PLATFORM === 'win32' ? 'claude.cmd' : 'claude');
-  const safeBin = path.join(binDir, PLATFORM === 'win32' ? 'claude-safe.cmd' : 'claude-safe');
+  const codeState = path.join(HOME, '.claude.json');
+  const codeCliShim = path.join(shimDir, PLATFORM === 'win32' ? 'claude.cmd' : 'claude');
+  const safeBin = path.join(shimDir, PLATFORM === 'win32' ? 'claude-safe.cmd' : 'claude-safe');
   const foundCode = findClaudeCodeExe();
   let codeEnvOk = false;
   if (fs.existsSync(codeSettings)) {
     try {
       const s = JSON.parse(fs.readFileSync(codeSettings, 'utf8'));
-      codeEnvOk = Boolean(s.env && s.env.HTTPS_PROXY && s.env.DISABLE_TELEMETRY === '1');
+      const e = s.env || {};
+      codeEnvOk = Boolean(e.HTTPS_PROXY && e.DISABLE_TELEMETRY === '1' && e.DISABLE_GROWTHBOOK === '1' && e.DISABLE_UPDATES === '1' && e.DO_NOT_TRACK === '1');
     } catch {}
   }
-  console.log(`    ${codeEnvOk ? '[OK]' : '[MISSING]'} ~/.claude/settings.json (proxy + telemetry-off env)`);
+  let codeAutoOff = false;
+  if (fs.existsSync(codeState)) {
+    try {
+      codeAutoOff = JSON.parse(fs.readFileSync(codeState, 'utf8')).autoUpdates === false;
+    } catch {}
+  }
+  console.log(`    ${codeEnvOk ? '[OK]' : '[MISSING]'} ~/.claude/settings.json (proxy + telemetry + GrowthBook + auto-update env)`);
+  console.log(`    ${codeAutoOff ? '[OK]' : '[WARN]'} ~/.claude.json (autoUpdates=false)`);
   console.log(`    ${fs.existsSync(codeCliShim) && fs.existsSync(safeBin) ? '[OK]' : '[MISSING]'} CLI wrappers (${codeCliShim} + claude-safe)`);
   console.log(`    ${foundCode ? `[OK] Real binary: ${foundCode}` : '[INFO] Standalone CLI binary not detected'}`);
 
-  if (PLATFORM === 'win32') {
-    try {
-      const uPath = execSync('powershell -NoProfile -Command "[Environment]::GetEnvironmentVariable(\'Path\', \'User\')"', { stdio: ['ignore', 'pipe', 'ignore'] }).toString('utf8').trim();
-      const firstEntry = (uPath.split(';')[0] || '').trim().toLowerCase();
-      console.log(`    ${firstEntry === binDir.toLowerCase() ? '[OK]' : '[WARN]'} User PATH priority (${binDir} is ${firstEntry === binDir.toLowerCase() ? 'first' : 'NOT first'})`);
-    } catch {}
-  }
+  const firstPath = getFirstUserPathEntry();
+  console.log(`    ${firstPath.toLowerCase() === shimDir.toLowerCase() ? '[OK]' : '[WARN]'} User PATH priority (${shimDir} is ${firstPath.toLowerCase() === shimDir.toLowerCase() ? 'first' : 'NOT first'})`);
 
   // 5. Firewall
   console.log('\n[5] Firewall UDP Kill-Switch:');
@@ -188,7 +233,7 @@ async function runDoctor() {
   }
 
   // 6. Live Proxy & Egress Geo Check
-  let proxyUrl = 'http://127.0.0.1:10809';
+  let proxyUrl = DEFAULT_PROXY;
   try {
     if (fs.existsSync(cfgPath)) proxyUrl = JSON.parse(fs.readFileSync(cfgPath, 'utf8')).proxy || proxyUrl;
   } catch {}
@@ -203,7 +248,8 @@ async function runDoctor() {
 }
 
 async function runUpdate(target, opts) {
-  const proxyUrl = opts.proxy || process.env.CLAUDE_PROXY || 'http://127.0.0.1:10809';
+  const proxyUrl = opts.proxy || process.env.CLAUDE_PROXY || DEFAULT_PROXY;
+  const timezone = opts.tz || DEFAULT_TIMEZONE;
   console.log(`=== SAFE UPDATE + RE-PATCH (${target} on ${PLATFORM}) ===`);
   const egress = await verifyEgress(proxyUrl);
   if (!egress.ok) {
@@ -211,7 +257,7 @@ async function runUpdate(target, opts) {
   }
   console.log(`[Geo-Guard] Egress verified: ${egress.ip} (${egress.country})\n`);
 
-  const proxyEnv = { ...process.env, HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, NO_PROXY: 'localhost,127.0.0.1,::1' };
+  const proxyEnv = { ...process.env, ...getSciencePrivacyEnv({ proxy: proxyUrl, tz: timezone }) };
 
   if (target === 'desktop' || target === 'all') {
     console.log('[Update] Checking OS package manager for Claude Desktop update...');
@@ -248,9 +294,9 @@ function printHelp() {
   console.log(`claude-privacy-patch — Cross-Platform In-Place Privacy, Geo-Guard & Auto-Patch Suite
 
 USAGE:
-  node cli.js patch  <desktop|science|code|all> [--sync] [--no-kill] [--lock-updates] [--target-dir DIR] [--proxy URL] [--tz TZ] [--lang LANG]
+  node cli.js patch  <desktop|science|code|all> [--sync] [--no-kill] [--lock-updates] [--reset-ids] [--target-dir DIR] [--proxy URL] [--tz TZ] [--lang LANG]
   node cli.js update <desktop|science|code|all> [--proxy URL] [--tz TZ] [--lang LANG]
-  node cli.js doctor                             Full audit (Fuses, ASAR, Shortcuts, PATH, CLI, Egress IP)
+  node cli.js doctor                             Full audit (Fuses, ASAR, Preloads, Policies, Shortcuts, PATH, Egress IP)
   node cli.js firewall <enable|disable|status> [--elevate]
 `);
 }
@@ -259,6 +305,7 @@ async function main() {
   const opts = {
     sync: args.includes('--sync'),
     noKill: args.includes('--no-kill'),
+    resetIds: args.includes('--reset-ids'),
     lockUpdates: args.includes('--lock-updates') ? true : undefined,
     targetDir: getFlag('--target-dir', undefined),
     proxy: getFlag('--proxy', undefined),

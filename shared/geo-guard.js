@@ -18,9 +18,24 @@ function checkPort(host, port, timeoutMs = 1500) {
   });
 }
 
-function httpsGetViaProxy(proxyHost, proxyPort, targetHost, targetPath, timeoutMs = 4500) {
+/**
+ * Performs an HTTPS GET strictly through an HTTP CONNECT proxy tunnel:
+ * wraps the tunneled socket in tls.connect(), then runs node:http over that
+ * already-encrypted TLSSocket so chunked responses are decoded natively with
+ * zero risk of direct fallback sockets.
+ */
+function httpsGetViaProxy(proxyHost, proxyPort, targetHost, targetPath, timeoutMs = 4500, tlsOptions = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.request({
+    let settled = false;
+    let tlsSock = null;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      try { if (tlsSock) tlsSock.destroy(); } catch {}
+      reject(err);
+    };
+
+    const connectReq = http.request({
       host: proxyHost,
       port: proxyPort,
       method: 'CONNECT',
@@ -28,66 +43,86 @@ function httpsGetViaProxy(proxyHost, proxyPort, targetHost, targetPath, timeoutM
       timeout: timeoutMs
     });
 
-    req.on('timeout', () => {
-      req.destroy(new Error('Proxy CONNECT timeout'));
+    connectReq.on('timeout', () => {
+      connectReq.destroy(new Error('Proxy CONNECT timeout'));
     });
-    req.on('error', reject);
+    connectReq.on('error', fail);
 
-    req.on('connect', (res, socket) => {
+    connectReq.on('connect', (res, socket) => {
       if (res.statusCode !== 200) {
         socket.destroy();
-        return reject(new Error(`Proxy CONNECT returned HTTP ${res.statusCode}`));
+        return fail(new Error(`Proxy CONNECT returned HTTP ${res.statusCode}`));
       }
 
-      const tlsSock = tls.connect({
+      tlsSock = tls.connect({
         socket,
         servername: targetHost,
-        timeout: timeoutMs
+        timeout: timeoutMs,
+        ...tlsOptions
       }, () => {
-        tlsSock.write(
-          `GET ${targetPath} HTTP/1.1\r\n` +
-          `Host: ${targetHost}\r\n` +
-          `User-Agent: curl/8.0\r\n` +
-          `Accept: application/json\r\n` +
-          `Connection: close\r\n\r\n`
-        );
+        const innerReq = http.request({
+          hostname: targetHost,
+          path: targetPath,
+          method: 'GET',
+          createConnection: () => tlsSock,
+          headers: {
+            Host: targetHost,
+            'User-Agent': 'curl/8.0',
+            Accept: 'application/json',
+            Connection: 'close'
+          },
+          timeout: timeoutMs
+        }, (resp) => {
+          const chunks = [];
+          resp.on('data', c => chunks.push(c));
+          resp.on('error', fail);
+          resp.on('end', () => {
+            try { tlsSock.destroy(); } catch {}
+            if (settled) return;
+            if (resp.statusCode < 200 || resp.statusCode >= 300) {
+              return fail(new Error(`Geo API HTTP ${resp.statusCode}`));
+            }
+            try {
+              const body = Buffer.concat(chunks).toString('utf8').trim();
+              const parsed = JSON.parse(body);
+              settled = true;
+              resolve(parsed);
+            } catch (e) {
+              fail(new Error(`Invalid JSON from geo API: ${e.message}`));
+            }
+          });
+        });
+
+        innerReq.on('timeout', () => innerReq.destroy(new Error('HTTPS request timeout')));
+        innerReq.on('error', fail);
+        innerReq.end();
       });
 
-      let raw = '';
-      tlsSock.setEncoding('utf8');
-      tlsSock.on('data', chunk => { raw += chunk; });
-      tlsSock.on('timeout', () => { tlsSock.destroy(new Error('TLS timeout')); });
-      tlsSock.on('error', reject);
-      tlsSock.on('end', () => {
-        const sep = raw.indexOf('\r\n\r\n');
-        if (sep === -1) return reject(new Error('Malformed HTTP response'));
-        const body = raw.slice(sep + 4).trim();
-        // Handle chunked encoding if present
-        const jsonStart = body.indexOf('{');
-        const jsonEnd = body.lastIndexOf('}');
-        if (jsonStart === -1 || jsonEnd === -1) {
-          return reject(new Error('No JSON in geo response'));
-        }
-        try {
-          resolve(JSON.parse(body.slice(jsonStart, jsonEnd + 1)));
-        } catch (e) {
-          reject(e);
-        }
+      tlsSock.on('timeout', () => {
+        tlsSock.destroy(new Error('TLS timeout'));
       });
+      tlsSock.on('error', fail);
     });
 
-    req.end();
+    connectReq.end();
   });
 }
 
-async function verifyEgress(proxyUrl = 'http://127.0.0.1:10809') {
+async function verifyEgress(proxyUrl = 'http://127.0.0.1:10809', options = {}) {
   let proxyHost = '127.0.0.1';
   let proxyPort = 10809;
   try {
     const u = new URL(proxyUrl);
+    if (!u.hostname) throw new Error('Missing proxy hostname');
     proxyHost = u.hostname;
     proxyPort = Number(u.port) || 10809;
-  } catch {}
+  } catch (e) {
+    return {
+      ok: false,
+      reason: 'invalid_proxy_url',
+      message: `Invalid proxy URL "${proxyUrl}": ${e.message}`
+    };
+  }
 
   const portOpen = await checkPort(proxyHost, proxyPort);
   if (!portOpen) {
@@ -106,7 +141,7 @@ async function verifyEgress(proxyUrl = 'http://127.0.0.1:10809') {
   let lastErr = null;
   for (const p of providers) {
     try {
-      const data = await httpsGetViaProxy(proxyHost, proxyPort, p.host, p.path);
+      const data = await httpsGetViaProxy(proxyHost, proxyPort, p.host, p.path, options.timeoutMs || 4500, options.tlsOptions || {});
       const info = p.parse(data);
       if (info.ip && info.country) {
         const code = String(info.country).toUpperCase();
@@ -138,4 +173,4 @@ async function verifyEgress(proxyUrl = 'http://127.0.0.1:10809') {
   };
 }
 
-module.exports = { checkPort, verifyEgress, BLOCKED_COUNTRIES };
+module.exports = { checkPort, httpsGetViaProxy, verifyEgress, BLOCKED_COUNTRIES };

@@ -1,12 +1,12 @@
 /**
  * Claude Desktop Privacy, Geo-Guard & Auto-RePatch Shield (Main Process)
  * Runs at line 1 of pkg.main (launcher.js / index.pre.js) before app boot.
- * - Executes synchronous Pre-Flight Geo-Guard via ELECTRON_RUN_AS_NODE=1 before any network request
+ * - Executes synchronous Pre-Flight Geo-Guard via cfg.nodePath before any network request
  * - Stubs os.networkInterfaces() and node:os.networkInterfaces()
- * - Enforces proxy on Chromium CLI, Node env (incl. Claude Code), and all Electron sessions
- * - Prevents Chromium local DNS leaks via host-resolver-rules
- * - Spoofs Intl.DateTimeFormat, getTimezoneOffset, and navigator.languages in renderer
- * - Hooks electron.autoUpdater ('update-downloaded') to automatically patch newly downloaded app-* builds
+ * - Enforces proxy across CLI flags, Node/Claude Code env, and session.setProxy() hooks
+ * - Blocks all Datadog/Sentry/Statsig/GrowthBook/Segment endpoints & tracking headers
+ * - Injects timezone & locale spoofing at document-start via registerPreloadScript
+ * - Re-patches newly downloaded Squirrel sibling builds safely with a lock
  */
 const fs = require('fs');
 const path = require('path');
@@ -14,13 +14,65 @@ const os = require('os');
 const { execFileSync, spawn } = require('child_process');
 const { app, session, BrowserWindow, autoUpdater } = require('electron');
 
+const envPresets = (() => {
+  try {
+    return require('./env-presets');
+  } catch {
+    return {
+      DEFAULT_PROXY: 'http://127.0.0.1:10809',
+      DEFAULT_TIMEZONE: 'Europe/Berlin',
+      DEFAULT_LANG: 'en-US',
+      STRIPPED_TRACKING_HEADERS: [
+        'anthropic-device-id', 'ant-did', 'anthropic-anonymous-id',
+        'x-datadog-trace-id', 'x-datadog-parent-id', 'x-datadog-origin',
+        'x-datadog-sampling-priority', 'sentry-trace', 'baggage'
+      ],
+      getClaudeCodePrivacyEnv: ({ proxy, tz }) => ({
+        HTTP_PROXY: proxy,
+        HTTPS_PROXY: proxy,
+        http_proxy: proxy,
+        https_proxy: proxy,
+        NO_PROXY: 'localhost,127.0.0.1,::1',
+        no_proxy: 'localhost,127.0.0.1,::1',
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        DISABLE_TELEMETRY: '1',
+        DISABLE_ERROR_REPORTING: '1',
+        DISABLE_GROWTHBOOK: '1',
+        DISABLE_AUTOUPDATER: '1',
+        DISABLE_UPDATES: '1',
+        DISABLE_UPGRADE_COMMAND: '1',
+        DISABLE_BUG_COMMAND: '1',
+        DISABLE_FEEDBACK_COMMAND: '1',
+        CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: '1',
+        DO_NOT_TRACK: '1',
+        TZ: tz
+      }),
+      isBlockedTelemetryUrl: (rawUrl) => {
+        try {
+          const u = new URL(rawUrl);
+          const h = u.hostname.toLowerCase();
+          return ['sentry.io', 'statsig.com', 'statsigapi.net', 'growthbook.io'].some(d => h === d || h.endsWith('.' + d))
+            || /^browser-intake-.*datadoghq\.(com|eu)$|^browser-intake-ddog-gov\.com$/i.test(h)
+            || u.pathname === '/api/v2/rum' || u.pathname.startsWith('/api/event_logging');
+        } catch {
+          return false;
+        }
+      }
+    };
+  }
+})();
+
 const CONFIG_PATH = path.join(__dirname, 'config.json');
+const BLACKHOLE_PROXY_MARKER = '255.255.255.255:9';
+const PROXY_BYPASS_RULES = 'localhost,127.0.0.1,::1,<-loopback>';
+const hookedSessions = new WeakSet();
+const repatchSpawnedDirs = new Set();
 
 function loadConfig() {
   const defaults = {
-    proxy: 'http://127.0.0.1:10809',
-    timezone: 'Europe/Berlin',
-    lang: 'en-US',
+    proxy: envPresets.DEFAULT_PROXY,
+    timezone: envPresets.DEFAULT_TIMEZONE,
+    lang: envPresets.DEFAULT_LANG,
     repoRoot: '',
     nodePath: 'node'
   };
@@ -32,161 +84,180 @@ function loadConfig() {
   return defaults;
 }
 
-const BLOCKED_HOSTS = [
-  'sentry.io',
-  'ingest.sentry.io',
-  'ingest.us.sentry.io',
-  'datadoghq.com',
-  'browser-intake-datadoghq.com',
-  'statsig.com',
-  'statsigapi.net',
-  'growthbook.io'
-];
-
-const STRIPPED_HEADERS = [
-  'anthropic-device-id',
-  'ant-did',
-  'anthropic-anonymous-id',
-  'x-datadog-trace-id',
-  'x-datadog-parent-id',
-  'x-datadog-origin',
-  'x-datadog-sampling-priority',
-  'sentry-trace',
-  'baggage'
-];
-
-const hookedSessions = new WeakSet();
+function getNodeBinary(cfg) {
+  return (cfg.nodePath && fs.existsSync(cfg.nodePath)) ? cfg.nodePath : 'node';
+}
 
 function runSyncGeoGuard(cfg) {
-  // Never block Squirrel install/uninstall internal lifecycle hooks
   if (process.argv.some(a => /^--squirrel-/i.test(a))) return;
   const geoCheckPath = path.join(__dirname, 'geo-check.js');
   if (!fs.existsSync(geoCheckPath)) return;
 
-  const nodeBin = (cfg.nodePath && fs.existsSync(cfg.nodePath)) ? cfg.nodePath : 'node';
   try {
-    execFileSync(nodeBin, [geoCheckPath, cfg.proxy, 'Claude Desktop Privacy Guard'], {
+    execFileSync(getNodeBinary(cfg), [geoCheckPath, cfg.proxy, 'Claude Desktop Privacy Guard'], {
       stdio: 'ignore',
       windowsHide: true
     });
   } catch (err) {
-    // Only fail closed if geo-check actively ran and exited non-zero (status 2 = Geo-Guard block)
     if (err && typeof err.status === 'number' && err.status !== 0) {
       process.exit(err.status);
     }
   }
 }
 
-function patchNewlyDownloadedSibling(cfg) {
-  if (!cfg.repoRoot) return;
-  const cliPath = path.join(cfg.repoRoot, 'cli.js');
-  if (!fs.existsSync(cliPath)) return;
-
-  const nodeBin = (cfg.nodePath && fs.existsSync(cfg.nodePath)) ? cfg.nodePath : 'node';
+function getUnpatchedSiblingDirs() {
   try {
     const currentAppDir = path.resolve(process.resourcesPath, '..');
     const squirrelRoot = path.dirname(currentAppDir);
-    if (!fs.existsSync(squirrelRoot)) return;
+    if (!fs.existsSync(squirrelRoot)) return [];
 
     const currentName = path.basename(currentAppDir);
+    const out = [];
     for (const entry of fs.readdirSync(squirrelRoot)) {
       if (!entry.startsWith('app-') || entry === currentName) continue;
       const siblingDir = path.join(squirrelRoot, entry);
       const siblingAsar = path.join(siblingDir, 'resources', 'app.asar');
       const siblingLoader = path.join(siblingDir, 'enhancements', 'loader.js');
       if (fs.existsSync(siblingAsar) && !fs.existsSync(siblingLoader)) {
-        const child = spawn(nodeBin, [
-          cliPath, 'patch', 'desktop',
-          '--target-dir', siblingDir,
-          '--no-kill',
-          '--proxy', cfg.proxy,
-          '--tz', cfg.timezone,
-          '--lang', cfg.lang
-        ], {
-          detached: true,
-          stdio: 'ignore',
-          windowsHide: true
-        });
-        child.unref();
+        out.push(siblingDir);
       }
     }
-  } catch (e) {
-    console.error('[PrivacyShield] Auto-repatch check failed:', e.message);
+    return out;
+  } catch {
+    return [];
   }
 }
 
-function hardenSession(sess, proxyUrl) {
+function patchNewlyDownloadedSibling(cfg, { synchronous = false } = {}) {
+  if (!cfg.repoRoot) return;
+  const cliPath = path.join(cfg.repoRoot, 'cli.js');
+  if (!fs.existsSync(cliPath)) return;
+
+  const nodeBin = getNodeBinary(cfg);
+  for (const siblingDir of getUnpatchedSiblingDirs()) {
+    const patchArgs = [
+      cliPath, 'patch', 'desktop',
+      '--target-dir', siblingDir,
+      '--no-kill',
+      '--proxy', cfg.proxy,
+      '--tz', cfg.timezone,
+      '--lang', cfg.lang
+    ];
+
+    if (synchronous) {
+      // Wait briefly if background repatch already started, then ensure completion before quitAndInstall
+      const lockFile = path.join(siblingDir, 'enhancements', '.patching');
+      const deadline = Date.now() + 25000;
+      while (fs.existsSync(lockFile) && Date.now() < deadline) {
+        try {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+        } catch {
+          break;
+        }
+      }
+      if (!fs.existsSync(path.join(siblingDir, 'enhancements', 'loader.js'))) {
+        try {
+          execFileSync(nodeBin, patchArgs, { stdio: 'ignore', windowsHide: true, timeout: 120000 });
+        } catch (e) {
+          console.error('[PrivacyShield] Sync auto-repatch failed:', e.message);
+        }
+      }
+      continue;
+    }
+
+    if (repatchSpawnedDirs.has(siblingDir)) continue;
+    repatchSpawnedDirs.add(siblingDir);
+    try {
+      const child = spawn(nodeBin, patchArgs, {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true
+      });
+      child.unref();
+    } catch (e) {
+      repatchSpawnedDirs.delete(siblingDir);
+      console.error('[PrivacyShield] Background auto-repatch failed:', e.message);
+    }
+  }
+}
+
+function buildAcceptLanguageHeader(lang) {
+  const short = (lang || 'en-US').split('-')[0];
+  return short && short !== lang ? `${lang},${short};q=0.9` : lang;
+}
+
+function hardenSession(sess, cfg) {
   if (!sess || hookedSessions.has(sess)) return;
   hookedSessions.add(sess);
 
-  if (proxyUrl && typeof sess.setProxy === 'function') {
-    sess.setProxy({ proxyRules: proxyUrl, proxyBypassRules: 'localhost,127.0.0.1' }).catch(() => {});
+  const forcedProxyCfg = {
+    mode: 'fixed_servers',
+    proxyRules: cfg.proxy,
+    proxyBypassRules: PROXY_BYPASS_RULES
+  };
+
+  if (cfg.proxy && typeof sess.setProxy === 'function') {
+    const origSetProxy = sess.setProxy.bind(sess);
+    origSetProxy(forcedProxyCfg).catch(() => {});
+
+    // Prevent internal partitions (e.g. cowork-vm-pac-fetch calling setProxy({ mode: 'direct' }))
+    // from bypassing cfg.proxy, while keeping intentional 255.255.255.255:9 blackhole sandboxes closed.
+    sess.setProxy = function guardedSetProxy(proxyCfg) {
+      const rules = String(proxyCfg && proxyCfg.proxyRules || '');
+      if (rules.includes(BLACKHOLE_PROXY_MARKER)) {
+        return origSetProxy(proxyCfg);
+      }
+      return origSetProxy(forcedProxyCfg);
+    };
+  }
+
+  // Register early document-start preload before page HTML/scripts execute
+  const preloadFile = path.join(__dirname, 'preload-spoof.js');
+  if (fs.existsSync(preloadFile)) {
+    try {
+      if (typeof sess.registerPreloadScript === 'function') {
+        sess.registerPreloadScript({
+          type: 'frame',
+          id: 'claude-privacy-shield-spoof',
+          filePath: preloadFile
+        });
+      } else if (typeof sess.setPreloads === 'function' && typeof sess.getPreloads === 'function') {
+        const cur = sess.getPreloads() || [];
+        if (!cur.includes(preloadFile)) sess.setPreloads([...cur, preloadFile]);
+      }
+    } catch {}
   }
 
   sess.webRequest.onBeforeRequest((details, callback) => {
-    try {
-      const url = new URL(details.url);
-      if (
-        BLOCKED_HOSTS.some(h => url.hostname === h || url.hostname.endsWith('.' + h)) ||
-        url.pathname === '/api/v2/rum' ||
-        url.pathname.startsWith('/api/event_logging')
-      ) {
-        return callback({ cancel: true });
-      }
-    } catch {}
+    if (envPresets.isBlockedTelemetryUrl(details.url)) {
+      return callback({ cancel: true });
+    }
     callback({ cancel: false });
   });
 
+  const acceptLang = buildAcceptLanguageHeader(cfg.lang);
   sess.webRequest.onBeforeSendHeaders((details, callback) => {
     const headers = { ...details.requestHeaders };
     for (const key of Object.keys(headers)) {
-      if (STRIPPED_HEADERS.includes(key.toLowerCase())) {
+      const lower = key.toLowerCase();
+      if (envPresets.STRIPPED_TRACKING_HEADERS.includes(lower) || lower === 'accept-language') {
         delete headers[key];
       }
+    }
+    if (acceptLang) {
+      headers['Accept-Language'] = acceptLang;
     }
     callback({ requestHeaders: headers });
   });
 }
 
-function buildRendererSpoofScript(tz, lang) {
-  const shortLang = lang.split('-')[0];
-  return `(() => {
-    if (window.__claudePrivacySpoofed) return;
-    window.__claudePrivacySpoofed = true;
-    const TARGET_TZ = ${JSON.stringify(tz)};
-    const TARGET_LANG = ${JSON.stringify(lang)};
-    const TARGET_LANGS = Object.freeze([TARGET_LANG, ${JSON.stringify(shortLang)}]);
-
-    try {
-      Object.defineProperty(navigator, 'language', { get: () => TARGET_LANG, configurable: true });
-      Object.defineProperty(navigator, 'languages', { get: () => TARGET_LANGS, configurable: true });
-    } catch {}
-
-    try {
-      const OrigDTF = Intl.DateTimeFormat;
-      const PatchedDTF = function(locales, options) {
-        const opts = options ? { ...options } : {};
-        if (!opts.timeZone) opts.timeZone = TARGET_TZ;
-        return new OrigDTF(locales || TARGET_LANG, opts);
-      };
-      PatchedDTF.prototype = OrigDTF.prototype;
-      PatchedDTF.supportedLocalesOf = OrigDTF.supportedLocalesOf.bind(OrigDTF);
-      Intl.DateTimeFormat = PatchedDTF;
-
-      Date.prototype.getTimezoneOffset = function() {
-        try {
-          const parts = new OrigDTF('en-US', { timeZone: TARGET_TZ, timeZoneName: 'shortOffset' }).formatToParts(this);
-          const tzPart = parts.find(p => p.type === 'timeZoneName')?.value || '';
-          const m = /GMT([+-])(\\d{1,2})(?::(\\d{2}))?/.exec(tzPart);
-          if (m) {
-            const sign = m[1] === '+' ? -1 : 1;
-            return sign * (parseInt(m[2], 10) * 60 + parseInt(m[3] || '0', 10));
-          }
-        } catch {}
-        return -60;
-      };
-    } catch {}
-  })();`;
+function getFallbackSpoofScript(tz, lang) {
+  try {
+    const { buildRendererSpoofScript } = require('./preload-spoof');
+    return buildRendererSpoofScript(tz, lang);
+  } catch {
+    return '';
+  }
 }
 
 function initPrivacyShield() {
@@ -204,21 +275,7 @@ function initPrivacyShield() {
     require('node:os').networkInterfaces = () => ({});
   } catch {}
 
-  if (cfg.proxy) {
-    process.env.HTTP_PROXY = cfg.proxy;
-    process.env.HTTPS_PROXY = cfg.proxy;
-    process.env.NO_PROXY = 'localhost,127.0.0.1,::1';
-  }
-  if (cfg.timezone) {
-    process.env.TZ = cfg.timezone;
-  }
-
-  // Harden built-in Claude Code & MCP child processes
-  process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
-  process.env.DISABLE_TELEMETRY = '1';
-  process.env.DISABLE_ERROR_REPORTING = '1';
-  process.env.DISABLE_AUTOUPDATER = '1';
-  process.env.DISABLE_BUG_COMMAND = '1';
+  Object.assign(process.env, envPresets.getClaudeCodePrivacyEnv({ proxy: cfg.proxy, tz: cfg.timezone }));
 
   if (app && app.commandLine) {
     if (cfg.proxy) {
@@ -238,10 +295,10 @@ function initPrivacyShield() {
     }
   }
 
-  // 2. Auto-patch newly downloaded Squirrel updates before restart
+  // 2. Auto-patch newly downloaded Squirrel updates (background on download, sync barrier before quit)
   if (autoUpdater && typeof autoUpdater.on === 'function') {
-    autoUpdater.on('update-downloaded', () => patchNewlyDownloadedSibling(cfg));
-    autoUpdater.on('before-quit-for-update', () => patchNewlyDownloadedSibling(cfg));
+    autoUpdater.on('update-downloaded', () => patchNewlyDownloadedSibling(cfg, { synchronous: false }));
+    autoUpdater.on('before-quit-for-update', () => patchNewlyDownloadedSibling(cfg, { synchronous: true }));
   }
 
   // 3. Restore/focus existing window on second launch
@@ -277,21 +334,23 @@ function initPrivacyShield() {
 
   // 5. Harden defaultSession AND every custom/partitioned session
   app.on('session-created', (sess) => {
-    hardenSession(sess, cfg.proxy);
+    hardenSession(sess, cfg);
   });
 
-  // 6. Inject renderer TZ & language spoof into web pages
-  const spoofScript = buildRendererSpoofScript(cfg.timezone, cfg.lang);
-  app.on('web-contents-created', (_evt, wc) => {
-    wc.on('dom-ready', () => {
-      try {
-        const url = wc.getURL() || '';
-        if (url.startsWith('http://') || url.startsWith('https://')) {
-          wc.executeJavaScript(spoofScript).catch(() => {});
-        }
-      } catch {}
+  // 6. Fallback renderer spoof injection if preload-spoof didn't cover a frame
+  const fallbackScript = getFallbackSpoofScript(cfg.timezone, cfg.lang);
+  if (fallbackScript) {
+    app.on('web-contents-created', (_evt, wc) => {
+      wc.on('dom-ready', () => {
+        try {
+          const url = wc.getURL() || '';
+          if (url.startsWith('http://') || url.startsWith('https://')) {
+            wc.executeJavaScript(fallbackScript).catch(() => {});
+          }
+        } catch {}
+      });
     });
-  });
+  }
 
   app.on('ready', () => {
     try {
@@ -300,10 +359,11 @@ function initPrivacyShield() {
       }
     } catch {}
     if (session && session.defaultSession) {
-      hardenSession(session.defaultSession, cfg.proxy);
+      hardenSession(session.defaultSession, cfg);
     }
-    patchNewlyDownloadedSibling(cfg);
+    patchNewlyDownloadedSibling(cfg, { synchronous: false });
   });
 }
 
 module.exports = initPrivacyShield;
+module.exports.isBlockedUrl = envPresets.isBlockedTelemetryUrl;
