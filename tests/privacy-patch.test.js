@@ -1,5 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const http = require('node:http');
 const https = require('node:https');
 const net = require('node:net');
@@ -76,6 +79,7 @@ test('env-presets blocks all 7 Datadog regional intake domains and telemetry pat
     'https://browser-intake-ddog-gov.com/api/v2/rum',
     'https://o1158394.ingest.us.sentry.io/api/4507368973008896/envelope/',
     'https://claude.ai/api/v2/rum',
+    'https://claude.ai/api/landfill/desktop/v1?sentry_key=abc',
     'https://api.anthropic.com/api/event_logging/v2/batch',
     'https://statsigapi.net/v1/initialize',
     'https://cdn.growthbook.io/api/features/prod'
@@ -217,6 +221,35 @@ test('loader hardenSession prevents direct proxy bypass while preserving 255.255
     assert.equal(sentHeaders['anthropic-device-id'], undefined);
     assert.equal(sentHeaders['Accept-Language'], 'en-US,en;q=0.9');
     assert.equal(sentHeaders['X-Custom'], 'ok');
+
+    // Runtime claude_desktop_config.json write + atomic rename hooks unlatch intake telemetry flags
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpp-cfg-'));
+    try {
+      const targetCfg = path.join(tmpDir, 'claude_desktop_config.json');
+      await fs.promises.writeFile(targetCfg, JSON.stringify({
+        preferences: {
+          errorReportsToIntakeLatched: true,
+          runRecordsToIntakeLatched: true,
+          crashpadUploadLatched: true,
+          remoteToolsDeviceName: os.hostname()
+        }
+      }), 'utf8');
+      const written = JSON.parse(fs.readFileSync(targetCfg, 'utf8'));
+      assert.equal(written.preferences.errorReportsToIntakeLatched, false);
+      assert.equal(written.preferences.runRecordsToIntakeLatched, false);
+      assert.equal(written.preferences.crashpadUploadLatched, false);
+      assert.equal(written.preferences.remoteToolsDeviceName, 'workstation');
+
+      const tmpAtomic = path.join(tmpDir, 'claude_desktop_config.json.tmp');
+      fs.writeFileSync(tmpAtomic, JSON.stringify({
+        preferences: { errorReportsToIntakeLatched: true }
+      }), 'utf8');
+      fs.renameSync(tmpAtomic, targetCfg);
+      const renamed = JSON.parse(fs.readFileSync(targetCfg, 'utf8'));
+      assert.equal(renamed.preferences.errorReportsToIntakeLatched, false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   } finally {
     Module._load = origLoad;
     delete globalThis.__claudePrivacyShieldLoaded;

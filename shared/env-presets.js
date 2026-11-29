@@ -32,6 +32,7 @@ const BLOCKED_TELEMETRY_HOSTS = [
 const BLOCKED_TELEMETRY_PATHS = [
   '/api/v2/rum',
   '/api/event_logging',
+  '/api/landfill',
   '/v1/rgstr'
 ];
 

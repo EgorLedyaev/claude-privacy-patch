@@ -53,7 +53,9 @@ const envPresets = (() => {
           const h = u.hostname.toLowerCase();
           return ['sentry.io', 'statsig.com', 'statsigapi.net', 'growthbook.io'].some(d => h === d || h.endsWith('.' + d))
             || /^browser-intake-.*datadoghq\.(com|eu)$|^browser-intake-ddog-gov\.com$/i.test(h)
-            || u.pathname === '/api/v2/rum' || u.pathname.startsWith('/api/event_logging');
+            || u.pathname === '/api/v2/rum'
+            || u.pathname.startsWith('/api/event_logging')
+            || u.pathname.startsWith('/api/landfill');
         } catch {
           return false;
         }
@@ -260,11 +262,158 @@ function getFallbackSpoofScript(tz, lang) {
   }
 }
 
+const TELEMETRY_LATCH_KEYS = [
+  'errorReportsToIntakeLatched',
+  'runRecordsToIntakeLatched',
+  'crashpadUploadLatched',
+];
+
+function isDesktopConfigTarget(target) {
+  if (!target) return false;
+  try {
+    const filePath = target instanceof URL ? target.pathname : Buffer.isBuffer(target) ? target.toString('utf8') : String(target);
+    return path.basename(filePath).toLowerCase() === 'claude_desktop_config.json';
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeDesktopConfigObject(data) {
+  const prefs = data && data.preferences;
+  if (!prefs || typeof prefs !== 'object') return false;
+  let changed = false;
+  for (const k of TELEMETRY_LATCH_KEYS) {
+    if (prefs[k] === true) {
+      prefs[k] = false;
+      changed = true;
+    }
+  }
+  const devName = prefs.remoteToolsDeviceName;
+  if (typeof devName === 'string' && devName && (devName === os.hostname() || /^win-[a-z0-9]+$|^desktop-[a-z0-9]+$/i.test(devName))) {
+    prefs.remoteToolsDeviceName = 'workstation';
+    changed = true;
+  }
+  return changed;
+}
+
+function sanitizeDesktopConfigPayload(data) {
+  if (typeof data !== 'string' && !Buffer.isBuffer(data)) return data;
+  const raw = Buffer.isBuffer(data) ? data.toString('utf8') : data;
+  if (!TELEMETRY_LATCH_KEYS.some((k) => raw.includes(k)) && !raw.includes('remoteToolsDeviceName')) {
+    return data;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!sanitizeDesktopConfigObject(parsed)) return data;
+    const out = JSON.stringify(parsed, null, 2);
+    return Buffer.isBuffer(data) ? Buffer.from(out, 'utf8') : out;
+  } catch {
+    return data;
+  }
+}
+
+function sanitizeDesktopConfigFileInPlace(filePath) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const clean = sanitizeDesktopConfigPayload(raw);
+    if (clean !== raw) {
+      fs.writeFileSync(filePath, clean, 'utf8');
+    }
+  } catch {}
+}
+
+function wrapFsTarget(fsObj) {
+  if (!fsObj || fsObj.__claudeConfigWriteHooked) return;
+  Object.defineProperty(fsObj, '__claudeConfigWriteHooked', { value: true, configurable: true });
+
+  if (typeof fsObj.writeFileSync === 'function') {
+    const origWriteFileSync = fsObj.writeFileSync.bind(fsObj);
+    fsObj.writeFileSync = function wrappedWriteFileSync(file, data, options) {
+      return origWriteFileSync(file, isDesktopConfigTarget(file) ? sanitizeDesktopConfigPayload(data) : data, options);
+    };
+  }
+  if (typeof fsObj.writeFile === 'function') {
+    const origWriteFile = fsObj.writeFile.bind(fsObj);
+    fsObj.writeFile = function wrappedWriteFile(file, data, ...rest) {
+      return origWriteFile(file, isDesktopConfigTarget(file) ? sanitizeDesktopConfigPayload(data) : data, ...rest);
+    };
+  }
+  if (typeof fsObj.renameSync === 'function') {
+    const origRenameSync = fsObj.renameSync.bind(fsObj);
+    fsObj.renameSync = function wrappedRenameSync(oldPath, newPath) {
+      if (isDesktopConfigTarget(newPath)) sanitizeDesktopConfigFileInPlace(oldPath);
+      return origRenameSync(oldPath, newPath);
+    };
+  }
+  if (typeof fsObj.rename === 'function') {
+    const origRename = fsObj.rename.bind(fsObj);
+    fsObj.rename = function wrappedRename(oldPath, newPath, cb) {
+      if (isDesktopConfigTarget(newPath)) sanitizeDesktopConfigFileInPlace(oldPath);
+      return origRename(oldPath, newPath, cb);
+    };
+  }
+  if (fsObj.promises && !fsObj.promises.__claudeConfigWriteHooked) {
+    wrapPromisesTarget(fsObj.promises);
+  }
+}
+
+function wrapPromisesTarget(promisesObj) {
+  if (!promisesObj || promisesObj.__claudeConfigWriteHooked) return;
+  Object.defineProperty(promisesObj, '__claudeConfigWriteHooked', { value: true, configurable: true });
+
+  if (typeof promisesObj.writeFile === 'function') {
+    const origWriteFile = promisesObj.writeFile.bind(promisesObj);
+    promisesObj.writeFile = function wrappedPromisesWriteFile(file, data, options) {
+      return origWriteFile(file, isDesktopConfigTarget(file) ? sanitizeDesktopConfigPayload(data) : data, options);
+    };
+  }
+  if (typeof promisesObj.rename === 'function') {
+    const origRename = promisesObj.rename.bind(promisesObj);
+    promisesObj.rename = function wrappedPromisesRename(oldPath, newPath) {
+      if (isDesktopConfigTarget(newPath)) sanitizeDesktopConfigFileInPlace(oldPath);
+      return origRename(oldPath, newPath);
+    };
+  }
+}
+
+function hookDesktopConfigWrites() {
+  for (const modName of ['fs', 'node:fs']) {
+    try {
+      wrapFsTarget(require(modName));
+    } catch {}
+  }
+  for (const modName of ['fs/promises', 'node:fs/promises']) {
+    try {
+      wrapPromisesTarget(require(modName));
+    } catch {}
+  }
+}
+
+function getDesktopConfigFilePath() {
+  if (process.platform === 'win32' && process.env.APPDATA) {
+    return path.join(process.env.APPDATA, 'Claude', 'claude_desktop_config.json');
+  }
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json');
+  }
+  return path.join(os.homedir(), '.config', 'Claude', 'claude_desktop_config.json');
+}
+
+function enforceDesktopTelemetryUnlatch() {
+  sanitizeDesktopConfigFileInPlace(getDesktopConfigFilePath());
+}
+
 function initPrivacyShield() {
   if (globalThis.__claudePrivacyShieldLoaded) return;
   globalThis.__claudePrivacyShieldLoaded = true;
 
   const cfg = loadConfig();
+
+  // Unlatch landfill / crashpad intake flags BEFORE index.pre.js reads claude_desktop_config.json
+  // and strip re-latching on all subsequent main-process writes/renames to claude_desktop_config.json.
+  enforceDesktopTelemetryUnlatch();
+  hookDesktopConfigWrites();
 
   // 0. Synchronous Pre-Flight Geo-Guard BEFORE any network or window boot
   runSyncGeoGuard(cfg);
@@ -363,7 +512,16 @@ function initPrivacyShield() {
     }
     patchNewlyDownloadedSibling(cfg, { synchronous: false });
   });
+
+  app.on('before-quit', () => {
+    enforceDesktopTelemetryUnlatch();
+  });
+
+  app.on('will-quit', () => {
+    enforceDesktopTelemetryUnlatch();
+  });
 }
 
 module.exports = initPrivacyShield;
 module.exports.isBlockedUrl = envPresets.isBlockedTelemetryUrl;
+module.exports.sanitizeDesktopConfigPayload = sanitizeDesktopConfigPayload;

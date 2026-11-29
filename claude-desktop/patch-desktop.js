@@ -61,15 +61,12 @@ function sanitizeDesktopConfigState(resetIds = false) {
       let changed = false;
 
       if (prefs) {
-        if (prefs.errorReportsToIntakeLatched !== false) {
-          prefs.errorReportsToIntakeLatched = false;
-          changed = true;
-          actions.push('preferences.errorReportsToIntakeLatched=false');
-        }
-        if (Object.hasOwn(prefs, 'crashpadUploadLatched') && prefs.crashpadUploadLatched !== false) {
-          prefs.crashpadUploadLatched = false;
-          changed = true;
-          actions.push('preferences.crashpadUploadLatched=false');
+        for (const latchKey of ['errorReportsToIntakeLatched', 'runRecordsToIntakeLatched', 'crashpadUploadLatched']) {
+          if (prefs[latchKey] !== false && (latchKey === 'errorReportsToIntakeLatched' || Object.hasOwn(prefs, latchKey))) {
+            prefs[latchKey] = false;
+            changed = true;
+            actions.push(`preferences.${latchKey}=false`);
+          }
         }
 
         const realHost = os.hostname().toLowerCase();
