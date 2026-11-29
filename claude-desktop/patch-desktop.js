@@ -23,6 +23,7 @@ const {
   applyEnterprisePolicies,
   createWindowsShortcut
 } = require('../shared/platform');
+const { updateDarwinAsarIntegrity, resignMacAppBundle } = require('../shared/macos-sign');
 const { buildPreloadFileContent } = require('./preload-spoof');
 const { DEFAULT_PROXY, DEFAULT_TIMEZONE, DEFAULT_LANG } = require('../shared/env-presets');
 
@@ -137,18 +138,21 @@ try {
   return { src: injection + entrySrc, injected: true };
 }
 
-async function patchDesktop(opts = {}) {
-  const proxyUrl = opts.proxy || process.env.CLAUDE_PROXY || DEFAULT_PROXY;
-  const timezone = opts.tz || DEFAULT_TIMEZONE;
-  const locale = opts.lang || DEFAULT_LANG;
-  const syncFromSource = Boolean(opts.sync);
-  const noKill = Boolean(opts.noKill);
-  const resetIds = Boolean(opts.resetIds);
-  const explicitTargetDir = opts.targetDir || '';
-
-  let dst = getDesktopTarget();
-  if (explicitTargetDir) {
-    dst = {
+function buildTargetFromDir(explicitTargetDir) {
+  if (PLATFORM === 'darwin' || explicitTargetDir.endsWith('.app')) {
+    const contents = path.join(explicitTargetDir, 'Contents');
+    return {
+      kind: 'macos-app',
+      inPlace: true,
+      dir: explicitTargetDir,
+      contentsDir: contents,
+      exePath: path.join(contents, 'MacOS', 'Claude'),
+      asarPath: path.join(contents, 'Resources', 'app.asar'),
+      enhancementsDir: path.join(contents, 'enhancements')
+    };
+  }
+  if (PLATFORM === 'win32') {
+    return {
       kind: 'squirrel',
       inPlace: true,
       dir: explicitTargetDir,
@@ -159,6 +163,29 @@ async function patchDesktop(opts = {}) {
       enhancementsDir: path.join(explicitTargetDir, 'enhancements')
     };
   }
+  const exeCandidate = fs.existsSync(path.join(explicitTargetDir, 'claude-desktop'))
+    ? path.join(explicitTargetDir, 'claude-desktop')
+    : path.join(explicitTargetDir, 'claude');
+  return {
+    kind: 'linux-dir',
+    inPlace: true,
+    dir: explicitTargetDir,
+    exePath: exeCandidate,
+    asarPath: path.join(explicitTargetDir, 'resources', 'app.asar'),
+    enhancementsDir: path.join(explicitTargetDir, 'enhancements')
+  };
+}
+
+async function patchDesktop(opts = {}) {
+  const proxyUrl = opts.proxy || process.env.CLAUDE_PROXY || DEFAULT_PROXY;
+  const timezone = opts.tz || DEFAULT_TIMEZONE;
+  const locale = opts.lang || DEFAULT_LANG;
+  const syncFromSource = Boolean(opts.sync);
+  const noKill = Boolean(opts.noKill);
+  const resetIds = Boolean(opts.resetIds);
+  const explicitTargetDir = opts.targetDir || '';
+
+  const dst = explicitTargetDir ? buildTargetFromDir(explicitTargetDir) : getDesktopTarget();
 
   const lockUpdates = opts.lockUpdates !== undefined ? Boolean(opts.lockUpdates) : (dst.kind !== 'squirrel');
   const configDst = path.join(dst.enhancementsDir, 'config.json');
@@ -183,8 +210,11 @@ async function patchDesktop(opts = {}) {
     const src = findDesktopSource();
     if (src) {
       console.log(`      Copying clean build (${src.kind} v${src.version}) -> ${dst.dir}`);
+      if (PLATFORM === 'darwin' && fs.existsSync(dst.dir)) {
+        fs.rmSync(dst.dir, { recursive: true, force: true });
+      }
       fs.mkdirSync(dst.dir, { recursive: true });
-      fs.cpSync(src.appDir, dst.dir, { recursive: true, force: true });
+      fs.cpSync(src.appDir, dst.dir, { recursive: true, force: true, verbatimSymlinks: true });
     } else if (!fs.existsSync(dst.exePath)) {
       throw new Error(`Claude Desktop not found on system and ${dst.dir} does not exist.`);
     }
@@ -223,10 +253,7 @@ async function patchDesktop(opts = {}) {
   console.log('[5/8] Checking Electron Fuses...');
   try {
     const { flipFuses, getCurrentFuseWire, FuseV1Options, FuseState } = require('@electron/fuses');
-    const targetBinary = PLATFORM === 'darwin'
-      ? path.join(dst.dir, 'Contents', 'Frameworks', 'Electron Framework.framework', 'Versions', 'A', 'Electron Framework')
-      : dst.exePath;
-    const fuseExe = fs.existsSync(targetBinary) ? targetBinary : dst.exePath;
+    const fuseExe = PLATFORM === 'darwin' && dst.dir.endsWith('.app') ? dst.dir : dst.exePath;
 
     const currentFuses = await getCurrentFuseWire(fuseExe);
     const asarValEnabled = currentFuses[FuseV1Options.EnableEmbeddedAsarIntegrityValidation] !== FuseState.DISABLE;
@@ -336,11 +363,18 @@ async function patchDesktop(opts = {}) {
   }
 
   if (PLATFORM === 'darwin') {
+    const integrityRes = updateDarwinAsarIntegrity(dst.dir);
+    if (integrityRes.updated > 0) {
+      console.log(`      Updated ElectronAsarIntegrity hash in Info.plist (${integrityRes.updated} entry).`);
+    } else if (integrityRes.cleared) {
+      console.log('      Cleared stale ElectronAsarIntegrity from Info.plist.');
+    }
+
     try {
-      execSync(`codesign --force --deep --sign - "${dst.dir}"`, { stdio: 'ignore' });
-      console.log('      Re-signed app bundle (ad-hoc codesign).');
+      const signRes = resignMacAppBundle(dst.dir);
+      console.log(`      Re-signed macOS bundle inside-out (${signRes.signedCount} targets) & verified signature.`);
     } catch (e) {
-      console.warn('      codesign warning:', e.message);
+      throw new Error(`macOS inside-out codesign failed: ${e.message}. On macOS 13+, grant Terminal "App Management" permission or patch a user copy in ~/Applications.`);
     }
   }
 

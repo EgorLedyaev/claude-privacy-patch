@@ -30,6 +30,7 @@ const { patchScience } = require('./claude-science/patch-science');
 const { patchCode } = require('./claude-code/patch-code');
 const { verifyEgress } = require('./shared/geo-guard');
 const { getFirewallStatus, enableFirewall, disableFirewall } = require('./shared/firewall');
+const { verifyDarwinAsarIntegrity, verifyMacAppSignature } = require('./shared/macos-sign');
 
 const args = process.argv.slice(2);
 const cmd = args[0] || 'help';
@@ -117,10 +118,7 @@ async function runDoctor() {
   if (fs.existsSync(dst.exePath)) {
     try {
       const { getCurrentFuseWire, FuseV1Options, FuseState } = require('@electron/fuses');
-      const targetBinary = PLATFORM === 'darwin'
-        ? path.join(dst.dir, 'Contents', 'Frameworks', 'Electron Framework.framework', 'Versions', 'A', 'Electron Framework')
-        : dst.exePath;
-      const fuseExe = fs.existsSync(targetBinary) ? targetBinary : dst.exePath;
+      const fuseExe = PLATFORM === 'darwin' && dst.dir.endsWith('.app') ? dst.dir : dst.exePath;
       const wire = await getCurrentFuseWire(fuseExe);
       const asarOff = wire[FuseV1Options.EnableEmbeddedAsarIntegrityValidation] === FuseState.DISABLE;
       const onlyOff = wire[FuseV1Options.OnlyLoadAppFromAsar] === FuseState.DISABLE;
@@ -128,6 +126,22 @@ async function runDoctor() {
     } catch (e) {
       console.log(`    [WARN] Could not inspect Electron Fuses: ${e.message}`);
     }
+  }
+
+  if (PLATFORM === 'darwin' && fs.existsSync(dst.dir)) {
+    try {
+      const integrity = verifyDarwinAsarIntegrity(dst.dir);
+      if (!integrity.present) {
+        console.log('    [OK] Info.plist ElectronAsarIntegrity absent (fuse-disabled)');
+      } else {
+        console.log(`    ${integrity.ok ? '[OK]' : '[FAIL]'} Info.plist ElectronAsarIntegrity hash ${integrity.ok ? 'matches repacked app.asar' : 'mismatch'}`);
+      }
+    } catch (e) {
+      console.log(`    [WARN] Could not inspect Info.plist ElectronAsarIntegrity: ${e.message}`);
+    }
+
+    const sig = verifyMacAppSignature(dst.dir);
+    console.log(`    ${sig.valid ? (sig.quarantined ? '[WARN]' : '[OK]') : '[FAIL]'} macOS code signature ${sig.valid ? (sig.quarantined ? 'valid (com.apple.quarantine present)' : 'valid (inside-out ad-hoc)') : `invalid (${sig.error})`}`);
   }
 
   if (fs.existsSync(dst.asarPath)) {

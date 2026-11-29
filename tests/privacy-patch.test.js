@@ -13,6 +13,7 @@ const crypto = require('node:crypto');
 const envPresets = require('../shared/env-presets');
 const geoGuard = require('../shared/geo-guard');
 const platform = require('../shared/platform');
+const macosSign = require('../shared/macos-sign');
 const preloadSpoof = require('../claude-desktop/preload-spoof');
 const { injectPrivacyLoaderHook } = require('../claude-desktop/patch-desktop');
 
@@ -320,5 +321,154 @@ test('geo-guard decodes chunked TLS-over-CONNECT responses, blocks RU, and allow
   } finally {
     await new Promise(r => proxySrv.close(r));
     await new Promise(r => httpsSrv.close(r));
+  }
+});
+
+test('macos-sign preserves public entitlements, strips restricted keys, and hashes ASAR header', async () => {
+  const sampleXml = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>com.apple.application-identifier</key>
+  <string>Q6L2SF6YDW.com.anthropic.claudefordesktop</string>
+  <key>com.apple.developer.team-identifier</key>
+  <string>Q6L2SF6YDW</string>
+  <key>com.apple.security.application-groups</key>
+  <array><string>group.anthropic</string></array>
+  <key>com.apple.security.virtualization</key>
+  <true/>
+  <key>com.apple.security.temporary-exception.mach-lookup.global-name</key>
+  <array>
+    <string>com.anthropic.helper</string>
+  </array>
+</dict>
+</plist>`;
+
+  const patched = macosSign.patchEntitlementsXml(sampleXml);
+  assert.ok(!patched.includes('com.apple.application-identifier'));
+  assert.ok(!patched.includes('com.apple.developer.team-identifier'));
+  assert.ok(!patched.includes('com.apple.security.application-groups'));
+  assert.ok(patched.includes('<key>com.apple.security.virtualization</key>'));
+  assert.ok(patched.includes('<string>com.anthropic.helper</string>'));
+  assert.ok(patched.includes('<key>com.apple.security.cs.disable-library-validation</key>'));
+  assert.ok(patched.includes('<key>com.apple.security.cs.allow-jit</key>'));
+
+  const mach64 = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]);
+  const fatMach = Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x02]);
+  const javaClass = Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x41]);
+  assert.equal(macosSign.isMachOBuffer(mach64), true);
+  assert.equal(macosSign.isMachOBuffer(fatMach), true);
+  assert.equal(macosSign.isMachOBuffer(javaClass), false);
+  assert.equal(macosSign.isMachOBuffer(Buffer.from('#!/bin/sh\n')), false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpp-asar-hash-'));
+  try {
+    const srcDir = path.join(tmpDir, 'src');
+    const asarOut = path.join(tmpDir, 'app.asar');
+    fs.mkdirSync(srcDir, { recursive: true });
+    fs.writeFileSync(path.join(srcDir, 'package.json'), JSON.stringify({ name: 'claude-test', version: '1.0.0' }), 'utf8');
+    await require('@electron/asar').createPackage(srcDir, asarOut);
+
+    const digest = macosSign.computeAsarHeaderSha256(asarOut);
+    assert.match(digest, /^[a-f0-9]{64}$/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('macos-sign clears quarantine, updates ElectronAsarIntegrity, and signs inside-out', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cpp-mac-bundle-'));
+  const appDir = path.join(tmpRoot, 'Claude.app');
+  const mach64 = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01, 0, 0, 0, 0]);
+
+  try {
+    fs.mkdirSync(path.join(appDir, 'Contents', 'MacOS'), { recursive: true });
+    fs.mkdirSync(path.join(appDir, 'Contents', 'Resources'), { recursive: true });
+    fs.mkdirSync(path.join(appDir, 'Contents', 'Frameworks', 'Electron Framework.framework', 'Versions', 'A', 'Libraries'), { recursive: true });
+    fs.mkdirSync(path.join(appDir, 'Contents', 'Frameworks', 'Electron Framework.framework', 'Versions', 'A', 'Helpers'), { recursive: true });
+    fs.mkdirSync(path.join(appDir, 'Contents', 'Frameworks', 'Claude Helper.app', 'Contents', 'MacOS'), { recursive: true });
+
+    const infoPlist = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>Claude</string>
+</dict></plist>`;
+    fs.writeFileSync(path.join(appDir, 'Contents', 'Info.plist'), infoPlist, 'utf8');
+    fs.writeFileSync(path.join(appDir, 'Contents', 'MacOS', 'Claude'), mach64);
+    fs.writeFileSync(path.join(appDir, 'Contents', 'Resources', 'claude-ssh-broker'), mach64);
+    fs.writeFileSync(path.join(appDir, 'Contents', 'Resources', 'run.sh'), '#!/bin/sh\necho ok\n', 'utf8');
+    fs.writeFileSync(path.join(appDir, 'Contents', 'Frameworks', 'Electron Framework.framework', 'Versions', 'A', 'Libraries', 'libffmpeg.dylib'), mach64);
+    fs.writeFileSync(path.join(appDir, 'Contents', 'Frameworks', 'Electron Framework.framework', 'Versions', 'A', 'Helpers', 'chrome_crashpad_handler'), mach64);
+    fs.writeFileSync(path.join(appDir, 'Contents', 'Frameworks', 'Claude Helper.app', 'Contents', 'Info.plist'), '<plist><dict><key>CFBundleExecutable</key><string>Claude Helper</string></dict></plist>', 'utf8');
+    fs.writeFileSync(path.join(appDir, 'Contents', 'Frameworks', 'Claude Helper.app', 'Contents', 'MacOS', 'Claude Helper'), mach64);
+
+    const srcAsarDir = path.join(tmpRoot, 'asar-src');
+    const asarFile = path.join(appDir, 'Contents', 'Resources', 'app.asar');
+    fs.mkdirSync(srcAsarDir, { recursive: true });
+    fs.writeFileSync(path.join(srcAsarDir, 'package.json'), '{"name":"desktop"}', 'utf8');
+    await require('@electron/asar').createPackage(srcAsarDir, asarFile);
+
+    const commands = [];
+    const seenEntPlists = [];
+    const mockRunCmd = (bin, args) => {
+      commands.push({ bin, args: [...args] });
+      if (bin === '/usr/bin/plutil') {
+        return JSON.stringify({
+          ElectronAsarIntegrity: { 'Resources/app.asar': { algorithm: 'SHA256', hash: '0'.repeat(64) } }
+        });
+      }
+      if (bin === 'codesign' && args.includes('--entitlements') && args.includes('-d')) {
+        return '<plist><dict><key>com.apple.security.virtualization</key><true/><key>com.apple.application-identifier</key><string>TEAM.id</string></dict></plist>';
+      }
+      if (bin === 'codesign' && args.includes('--sign')) {
+        const entIdx = args.indexOf('--entitlements');
+        if (entIdx !== -1 && args[entIdx + 1]) {
+          seenEntPlists.push(fs.readFileSync(args[entIdx + 1], 'utf8'));
+        }
+      }
+      return '';
+    };
+
+    const integ = macosSign.updateDarwinAsarIntegrity(appDir, { runCmd: mockRunCmd });
+    assert.equal(integ.updated, 1);
+    const pbCall = commands.find(c => c.bin === '/usr/libexec/PlistBuddy');
+    assert.ok(pbCall && pbCall.args[1].includes(macosSign.computeAsarHeaderSha256(asarFile)));
+
+    const res = macosSign.resignMacAppBundle(appDir, {
+      runCmd: mockRunCmd,
+      checkRuntime: () => true
+    });
+    assert.equal(res.verified, true);
+    assert.equal(commands.find(c => c.bin === 'xattr').args[0], '-cr');
+
+    const signTargets = commands
+      .filter(c => c.bin === 'codesign' && c.args.includes('--sign'))
+      .map(c => ({ target: c.args[c.args.length - 1], args: c.args }));
+
+    // Every --sign call must avoid --deep and run strictly bottom-up
+    for (const s of signTargets) {
+      assert.ok(!s.args.includes('--deep'), `unexpected --deep flag on ${s.target}`);
+    }
+
+    const idxLib = signTargets.findIndex(s => s.target.endsWith('libffmpeg.dylib'));
+    const idxHelperBin = signTargets.findIndex(s => s.target.endsWith('claude-ssh-broker'));
+    const idxCrashpad = signTargets.findIndex(s => s.target.endsWith('chrome_crashpad_handler'));
+    const idxFramework = signTargets.findIndex(s => s.target.endsWith('Electron Framework.framework'));
+    const idxHelperApp = signTargets.findIndex(s => s.target.endsWith('Claude Helper.app'));
+    const idxRoot = signTargets.findIndex(s => s.target === appDir);
+
+    assert.ok(idxLib !== -1 && idxHelperBin !== -1 && idxCrashpad !== -1 && idxFramework !== -1 && idxHelperApp !== -1 && idxRoot !== -1);
+    assert.equal(signTargets.some(s => s.target.endsWith('run.sh')), false, 'non-Mach-O scripts must not be signed');
+    assert.ok(idxLib < idxFramework && idxCrashpad < idxFramework);
+    assert.ok(idxFramework < idxHelperApp && idxHelperApp < idxRoot);
+    assert.equal(idxRoot, signTargets.length - 1);
+
+    assert.ok(seenEntPlists.length > 0);
+    assert.ok(seenEntPlists.every(xml => xml.includes('disable-library-validation') && !xml.includes('application-identifier')));
+
+    const lastCmd = commands[commands.length - 1];
+    assert.equal(lastCmd.bin, 'codesign');
+    assert.ok(lastCmd.args.includes('--verify'));
+    assert.equal(lastCmd.args[lastCmd.args.length - 1], appDir);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

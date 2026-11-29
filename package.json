@@ -16,7 +16,7 @@
     "doctor": "node cli.js doctor",
     "status": "node cli.js doctor",
     "test": "node --test tests/*.test.js",
-    "lint": "node --check cli.js && node --check shared/env-presets.js && node --check shared/platform.js && node --check shared/geo-guard.js && node --check shared/geo-check.js && node --check shared/launch-guarded.js && node --check shared/firewall.js && node --check claude-desktop/loader.js && node --check claude-desktop/preload-spoof.js && node --check claude-desktop/patch-desktop.js && node --check claude-science/patch-science.js && node --check claude-science/claude-science-safe.js && node --check claude-code/patch-code.js && node --check claude-code/claude-safe.js && node --check tests/privacy-patch.test.js"
+    "lint": "node --check cli.js && node --check shared/env-presets.js && node --check shared/platform.js && node --check shared/geo-guard.js && node --check shared/geo-check.js && node --check shared/launch-guarded.js && node --check shared/firewall.js && node --check shared/macos-sign.js && node --check claude-desktop/loader.js && node --check claude-desktop/preload-spoof.js && node --check claude-desktop/patch-desktop.js && node --check claude-science/patch-science.js && node --check claude-science/claude-science-safe.js && node --check claude-code/patch-code.js && node --check claude-code/claude-safe.js && node --check tests/privacy-patch.test.js"
   },
   "dependencies": {
     "@electron/asar": "^3.2.18",
