@@ -14,6 +14,9 @@ const envPresets = require('../shared/env-presets');
 const geoGuard = require('../shared/geo-guard');
 const platform = require('../shared/platform');
 const macosSign = require('../shared/macos-sign');
+const scienceArchive = require('../claude-science/science-archive');
+const { renderReaderHtml } = require('../claude-science/science-reader-ui');
+const { createReaderServer } = require('../claude-science/science-reader-server');
 const preloadSpoof = require('../claude-desktop/preload-spoof');
 const { injectPrivacyLoaderHook } = require('../claude-desktop/patch-desktop');
 
@@ -468,6 +471,151 @@ test('macos-sign clears quarantine, updates ElectronAsarIntegrity, and signs ins
     assert.equal(lastCmd.bin, 'codesign');
     assert.ok(lastCmd.args.includes('--verify'));
     assert.equal(lastCmd.args[lastCmd.args.length - 1], appDir);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('science-reader UI renders syntactically valid inline JS for both live and static modes', () => {
+  for (const mode of ['live', 'static']) {
+    const html = renderReaderHtml({ mode });
+    assert.ok(html.includes('Read-Only Archive'));
+    const scripts = [...html.matchAll(/<script(?:\s+[^>]*)?>([\s\S]*?)<\/script>/gi)]
+      .map(m => m[1])
+      .filter(s => s.trim().length > 0);
+    assert.equal(scripts.length, 1);
+    assert.doesNotThrow(() => new vm.Script(scripts[0]));
+    if (mode === 'static') {
+      assert.ok(html.includes('<script src="./archive-data.js"></script>'));
+    }
+  }
+});
+
+test('science-archive snapshots WAL DB, preserves user chats in Example project, exports clean tree, and serves safe read-only HTTP API', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cpp-sci-test-'));
+  const scienceDir = path.join(tmpRoot, '.claude-science');
+  const orgId = 'org-uuid-1';
+  const orgDir = path.join(scienceDir, 'orgs', orgId);
+  const artDir = path.join(orgDir, 'artifacts');
+  const exportDir = path.join(tmpRoot, 'exported');
+
+  try {
+    fs.mkdirSync(artDir, { recursive: true });
+    fs.writeFileSync(path.join(scienceDir, 'active-org.json'), JSON.stringify({
+      org_uuid: orgId,
+      org_name: 'Test Org'
+    }), 'utf8');
+
+    const dbPath = path.join(orgDir, 'operon-cli.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, description TEXT, created_at INTEGER, updated_at INTEGER, archived_at INTEGER);
+      CREATE TABLE artifact_folders (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, name TEXT, sort_order INTEGER, is_conversation_folder INTEGER, is_user_uploads_folder INTEGER);
+      CREATE TABLE frames (id TEXT PRIMARY KEY, project_id TEXT, parent_frame_id TEXT, root_frame_id TEXT, name TEXT, agent_name TEXT, delegate_name TEXT, conversation_type TEXT, model TEXT, status TEXT, is_hidden INTEGER, created_at INTEGER, updated_at INTEGER);
+      CREATE TABLE frame_messages (frame_id TEXT, idx INTEGER, msg_json TEXT, msg_uuid TEXT);
+      CREATE TABLE artifacts (id TEXT PRIMARY KEY, project_id TEXT, root_frame_id TEXT, frame_id TEXT, folder_id TEXT, filename TEXT, created_at INTEGER, latest_version_id TEXT, is_user_upload INTEGER, is_ephemeral INTEGER);
+      CREATE TABLE artifact_versions (id TEXT PRIMARY KEY, artifact_id TEXT, version_number INTEGER, content_type TEXT, size_bytes INTEGER, storage_path TEXT);
+    `);
+
+    db.prepare('INSERT INTO projects VALUES (?,?,?,?,?,?)').run('proj_example', 'Example project', 'Built-in examples', 1000, 1000, null);
+    db.prepare('INSERT INTO projects VALUES (?,?,?,?,?,?)').run('proj_real', 'Real Research', null, 2000, 3000, null);
+
+    db.prepare('INSERT INTO artifact_folders VALUES (?,?,?,?,?,?,?)').run('fld_root', 'proj_real', null, 'Reports', 0, 0, 0);
+    db.prepare('INSERT INTO artifact_folders VALUES (?,?,?,?,?,?,?)').run('fld_sub', 'proj_real', 'fld_root', 'Final', 0, 0, 0);
+
+    db.prepare('INSERT INTO frames VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run('fr_seed', 'proj_example', null, 'fr_seed', 'Demo Example', null, null, 'agent', null, 'completed', 0, 1001, 1001);
+    db.prepare('INSERT INTO frames VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run('fr_ex_user', 'proj_example', null, 'fr_ex_user', 'User Chat in Example', null, null, 'agent', 'claude-sonnet-5-5', 'completed', 0, 1500, 1500);
+    db.prepare('INSERT INTO frames VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run('fr_main', 'proj_real', null, 'fr_main', 'Main Analysis', null, null, 'agent', 'claude-sonnet-5-5', 'completed', 0, 2100, 2500);
+    db.prepare('INSERT INTO frames VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run('fr_sub', 'proj_real', 'fr_main', 'fr_main', null, 'researcher', 'helper', 'agent', 'claude-sonnet-5-5', 'completed', 0, 2200, 2300);
+    db.prepare('INSERT INTO frames VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run('fr_up', 'proj_real', null, 'fr_up', 'User Uploads', null, null, 'uploads', null, 'completed', 0, 2001, 2001);
+
+    const insMsg = db.prepare('INSERT INTO frame_messages VALUES (?,?,?,?)');
+    insMsg.run('fr_main', 0, JSON.stringify({ role: 'user', content: [{ type: 'text', text: '[System] <skill_discovery>hidden</skill_discovery>' }, { type: 'text', text: 'Analyze kinetics please' }] }), 'u0');
+    insMsg.run('fr_main', 1, JSON.stringify({ role: 'user', content: [{ type: 'image', source: { type: '_disk_ref', path: 'x.png', media_type: 'image/png' }, _saved_artifact: { filename: 'plot.png', vid: 'ver_img' } }] }), 'u1');
+    insMsg.run('fr_main', 2, JSON.stringify({ role: 'assistant', content: [{ type: 'thinking', thinking: 'internal thought' }, { type: 'tool_use', id: 't1', name: 'python', input: { code: 'print(42)' } }, { type: 'text', text: 'Done! <script>alert(1)</script>' }] }), 'a1');
+    insMsg.run('fr_sub', 0, JSON.stringify({ role: 'assistant', content: [{ type: 'text', text: 'Subagent done' }] }), 's1');
+
+    // Create physical files in artifacts dir + DB rows (keep WAL open to test snapshot isolation)
+    fs.mkdirSync(path.join(artDir, 'proj_example'), { recursive: true });
+    fs.mkdirSync(path.join(artDir, 'proj_real'), { recursive: true });
+    fs.writeFileSync(path.join(artDir, 'proj_example', 'seed.txt'), 'seed', 'utf8');
+    fs.writeFileSync(path.join(artDir, 'proj_example', 'user_ex.txt'), 'user in example', 'utf8');
+    fs.writeFileSync(path.join(artDir, 'proj_real', 'v1_test.txt'), 'Привет мир', 'utf8');
+    fs.writeFileSync(path.join(artDir, 'proj_real', 'v1_plot.png'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    fs.writeFileSync(path.join(artDir, 'proj_real', 'v1_diag.svg'), '<svg xmlns="http://www.w3.org/2000/svg"></svg>', 'utf8');
+
+    const insArt = db.prepare('INSERT INTO artifacts VALUES (?,?,?,?,?,?,?,?,?,?)');
+    const insVer = db.prepare('INSERT INTO artifact_versions VALUES (?,?,?,?,?,?)');
+    insArt.run('art_seed', 'proj_example', 'fr_seed', 'fr_seed', null, 'seed.txt', 1001, 'ver_seed', 0, 0);
+    insVer.run('ver_seed', 'art_seed', 1, 'text/plain', 4, 'proj_example/seed.txt');
+
+    insArt.run('art_ex_user', 'proj_example', 'fr_ex_user', 'fr_ex_user', null, 'user_ex.txt', 1500, 'ver_ex_user', 0, 0);
+    insVer.run('ver_ex_user', 'art_ex_user', 1, 'text/plain', 15, 'proj_example/user_ex.txt');
+
+    insArt.run('art_ru', 'proj_real', 'fr_main', 'fr_main', 'fld_sub', '%D0%A2%D0%B5%D1%81%D1%82.txt', 2400, 'ver_ru', 0, 0);
+    insVer.run('ver_ru', 'art_ru', 1, 'text/plain', 19, 'proj_real/v1_test.txt');
+
+    insArt.run('art_img', 'proj_real', 'fr_main', 'fr_main', null, 'plot.png', 2410, 'ver_img', 0, 0);
+    insVer.run('ver_img', 'art_img', 1, 'image/png', 8, 'proj_real/v1_plot.png');
+
+    insArt.run('art_svg', 'proj_real', 'fr_main', 'fr_main', null, 'diag.svg', 2420, 'ver_svg', 0, 0);
+    insVer.run('ver_svg', 'art_svg', 1, 'image/svg+xml', 44, 'proj_real/v1_diag.svg');
+
+    // Keep db open during snapshot read & HTTP tests to verify concurrent WAL snapshot handling
+    const idxNoExamples = scienceArchive.loadArchiveIndex({ scienceDir, includeExamples: false });
+    assert.equal(idxNoExamples.chats.some(c => c.id === 'fr_seed'), false);
+    assert.equal(idxNoExamples.chats.some(c => c.id === 'fr_ex_user'), true, 'user chat in Example project must stay visible');
+    assert.equal(idxNoExamples.chats.some(c => c.id === 'fr_up'), false, 'uploads placeholder frame excluded from chat list');
+    const ruArt = idxNoExamples.artifacts.find(a => a.id === 'art_ru');
+    assert.equal(ruArt.displayName, 'Тест.txt');
+    assert.equal(ruArt.relFolderPath, 'Reports/Final');
+
+    const chatData = scienceArchive.loadChatTranscript('fr_main', { scienceDir });
+    assert.equal(chatData.subframes.length, 1);
+    assert.equal(chatData.messages[0].systemBlocks.length, 1);
+    assert.equal(chatData.messages[0].blocks[0].text, 'Analyze kinetics please');
+    assert.equal(chatData.messages[1].blocks[0].artifactId, 'art_img');
+
+    const expRes = scienceArchive.exportScienceArchive({ scienceDir, outDir: exportDir });
+    assert.equal(expRes.filesCount, 4);
+    assert.equal(expRes.chatsCount, 2);
+    assert.ok(fs.existsSync(path.join(exportDir, 'Real Research', 'Reports', 'Final', 'Тест.txt')));
+    assert.ok(fs.existsSync(path.join(exportDir, 'Real Research', '_chats', 'Main Analysis.md')));
+    assert.ok(fs.existsSync(path.join(exportDir, 'archive-data.js')));
+    assert.ok(fs.existsSync(path.join(exportDir, 'index.html')));
+
+    let launched = 0;
+    const srv = createReaderServer({ scienceDir, launchScience: () => { launched += 1; } });
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    try {
+      const archRes = await fetch(`http://127.0.0.1:${port}/api/archive`);
+      assert.equal(archRes.status, 200);
+      const archJson = await archRes.json();
+      assert.equal(archJson.org.name, 'Test Org');
+
+      const svgRes = await fetch(`http://127.0.0.1:${port}/api/file/art_svg`);
+      assert.equal(svgRes.status, 200);
+      assert.equal(svgRes.headers.get('content-security-policy'), 'sandbox');
+
+      const evilPost = await fetch(`http://127.0.0.1:${port}/api/launch-science`, {
+        method: 'POST',
+        headers: { Origin: 'https://evil.example' }
+      });
+      assert.equal(evilPost.status, 403);
+
+      const goodPost = await fetch(`http://127.0.0.1:${port}/api/launch-science`, {
+        method: 'POST',
+        headers: { Origin: `http://127.0.0.1:${port}` }
+      });
+      assert.equal(goodPost.status, 200);
+      assert.equal(launched, 1);
+    } finally {
+      await new Promise(r => srv.close(r));
+      try { db.close(); } catch {}
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

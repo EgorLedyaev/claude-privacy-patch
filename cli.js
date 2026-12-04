@@ -28,6 +28,8 @@ const { DEFAULT_PROXY, DEFAULT_TIMEZONE, getSciencePrivacyEnv } = require('./sha
 const { patchDesktop } = require('./claude-desktop/patch-desktop');
 const { patchScience } = require('./claude-science/patch-science');
 const { patchCode } = require('./claude-code/patch-code');
+const { loadArchiveIndex, exportScienceArchive } = require('./claude-science/science-archive');
+const { startScienceReader } = require('./claude-science/science-reader-server');
 const { verifyEgress } = require('./shared/geo-guard');
 const { getFirewallStatus, enableFirewall, disableFirewall } = require('./shared/firewall');
 const { verifyDarwinAsarIntegrity, verifyMacAppSignature } = require('./shared/macos-sign');
@@ -198,6 +200,12 @@ async function runDoctor() {
   console.log(`    ${sciTelOff ? '[OK]' : '[WARN]'} ~/.claude-science/config.toml (top-level disable_telemetry = true)`);
   console.log(`    ${fs.existsSync(path.join(shimDir, 'launch-guarded.js')) ? '[OK]' : '[MISSING]'} GUI Geo-Guard launcher`);
   console.log(`    ${fs.existsSync(sciCliShim) ? '[OK]' : '[MISSING]'} CLI wrapper (${sciCliShim})`);
+  const sciReaderShim = path.join(shimDir, PLATFORM === 'win32' ? 'claude-science-reader.cmd' : 'claude-science-reader');
+  console.log(`    ${fs.existsSync(sciReaderShim) ? '[OK]' : '[INFO]'} Read-Only Archive viewer (${sciReaderShim})`);
+  try {
+    const idx = loadArchiveIndex({});
+    console.log(`    [INFO] Local archive: ${idx.projects.length} projects, ${idx.chats.length} chats, ${idx.artifacts.length} files`);
+  } catch {}
 
   if (PLATFORM === 'win32') {
     const sysProxy = getWindowsSystemProxyStatus();
@@ -310,6 +318,8 @@ function printHelp() {
 USAGE:
   node cli.js patch  <desktop|science|code|all> [--sync] [--no-kill] [--lock-updates] [--reset-ids] [--target-dir DIR] [--proxy URL] [--tz TZ] [--lang LANG]
   node cli.js update <desktop|science|code|all> [--proxy URL] [--tz TZ] [--lang LANG]
+  node cli.js reader science [--port PORT] [--org-id ID] [--no-open]
+  node cli.js export science [--out DIR] [--org-id ID] [--include-examples] [--include-ephemeral] [--include-tools] [--include-thinking]
   node cli.js doctor                             Full audit (Fuses, ASAR, Preloads, Policies, Shortcuts, PATH, Egress IP)
   node cli.js firewall <enable|disable|status> [--elevate]
 `);
@@ -346,6 +356,36 @@ async function main() {
       process.exit(1);
     }
     await runUpdate(t, opts);
+  } else if (cmd === 'reader' || cmd === 'view') {
+    if (sub && sub !== 'science') {
+      console.error('Reader is currently supported for: science');
+      process.exit(1);
+    }
+    await startScienceReader({
+      port: parseInt(getFlag('--port', '0'), 10) || 0,
+      orgId: getFlag('--org-id', ''),
+      open: !args.includes('--no-open')
+    });
+  } else if (cmd === 'export') {
+    if (sub && sub !== 'science') {
+      console.error('Export is currently supported for: science');
+      process.exit(1);
+    }
+    const res = exportScienceArchive({
+      outDir: getFlag('--out', undefined),
+      orgId: getFlag('--org-id', ''),
+      includeExamples: args.includes('--include-examples'),
+      includeEphemeral: args.includes('--include-ephemeral'),
+      includeTools: args.includes('--include-tools'),
+      includeThinking: args.includes('--include-thinking')
+    });
+    console.log('=== CLAUDE SCIENCE ARCHIVE EXPORT COMPLETE ===');
+    console.log(`Organization: ${res.orgName}`);
+    console.log(`Projects:     ${res.projectsCount}`);
+    console.log(`Chats (.md):  ${res.chatsCount}`);
+    console.log(`Files:        ${res.filesCount} (missing: ${res.missingFiles})`);
+    console.log(`Output dir:   ${res.outDir}`);
+    console.log(`Offline UI:   ${res.indexHtml}`);
   } else if (cmd === 'doctor' || cmd === 'status' || cmd === 'verify') {
     await runDoctor();
   } else if (cmd === 'firewall') {

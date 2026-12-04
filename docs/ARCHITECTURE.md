@@ -16,6 +16,7 @@
 ## 3. Claude Science (`claude-science/`)
 - В `~/.claude-science/config.toml` **верхним ключом до секций** ставится `disable_telemetry = true`, а в `[network]` задаются `proxy` и `no_proxy`.
 - Лаунчеры GUI и CLI передают `DO_NOT_TRACK=1`, `OPERON_DISABLE_TELEMETRY=1`, `OPERON_DISABLE_NONESSENTIAL_TRAFFIC=1` и все флаги встроенного Claude Code; встроенное окно Electron `42.10.0` (где CLI `--proxy-server` и модификация `shell/*.js` запрещены политикой и SHA-256 манифестом) проверяется через WinINet-статус в `doctor`.
+- `science-archive.js` + `science-reader-ui.js` + `science-reader-server.js` реализуют автономный Read-Only просмотрщик (`reader science` / `claude-science-reader`) и статический оффлайн-экспорт (`export science`) поверх snapshot-копии `operon-cli.db` (+ `-wal`/`-shm`) через встроенный `node:sqlite`, декодируя имена файлов, отделяя seed-примеры от пользовательских чатов и сохраняя вход в полный режим из модалки настроек.
 
 ## 4. Claude Code CLI (`claude-code/`)
 - Настройки применяются нативно через `~/.claude/settings.json` (`env`) и `~/.claude.json` (`autoUpdates: false`); устаревшие DWORD-ключи из `HKCU\SOFTWARE\Policies\ClaudeCode` (не читаемые бинарником `2.1.308`) очищаются, чтобы не конфликтовать со схемой `Settings`.

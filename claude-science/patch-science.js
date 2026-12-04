@@ -82,11 +82,16 @@ ssl_no_revoke = true
   fs.copyFileSync(path.join(REPO_ROOT, 'shared', 'launch-guarded.js'), path.join(shimDir, 'launch-guarded.js'));
   fs.copyFileSync(path.join(REPO_ROOT, 'shared', 'platform.js'), path.join(shimDir, 'platform.js'));
   fs.copyFileSync(path.join(__dirname, 'claude-science-safe.js'), path.join(shimDir, 'claude-science-safe.js'));
+  fs.copyFileSync(path.join(__dirname, 'science-archive.js'), path.join(shimDir, 'science-archive.js'));
+  fs.copyFileSync(path.join(__dirname, 'science-reader-ui.js'), path.join(shimDir, 'science-reader-ui.js'));
+  fs.copyFileSync(path.join(__dirname, 'science-reader-server.js'), path.join(shimDir, 'science-reader-server.js'));
 
   if (PLATFORM === 'win32') {
     const cmdBody = '@echo off\r\nnode "%~dp0claude-science-safe.js" %*\r\n';
+    const readerCmdBody = '@echo off\r\nnode "%~dp0science-reader-server.js" %*\r\n';
     fs.writeFileSync(path.join(shimDir, 'claude-science.cmd'), cmdBody, 'utf8');
     fs.writeFileSync(path.join(shimDir, 'claude-science-safe.cmd'), cmdBody, 'utf8');
+    fs.writeFileSync(path.join(shimDir, 'claude-science-reader.cmd'), readerCmdBody, 'utf8');
 
     // Clean up legacy shims in ~/.local/bin and legacy scripts in Programs/ClaudeScience
     const legacyBin = path.join(HOME, '.local', 'bin');
@@ -106,8 +111,10 @@ ssl_no_revoke = true
     ensureDirInFrontOfPath(shimDir);
   } else {
     const sh = '#!/usr/bin/env bash\nexec node "$(dirname "$0")/claude-science-safe.js" "$@"\n';
+    const readerSh = '#!/usr/bin/env bash\nexec node "$(dirname "$0")/science-reader-server.js" "$@"\n';
     fs.writeFileSync(path.join(shimDir, 'claude-science'), sh, { mode: 0o755 });
     fs.writeFileSync(path.join(shimDir, 'claude-science-safe'), sh, { mode: 0o755 });
+    fs.writeFileSync(path.join(shimDir, 'claude-science-reader'), readerSh, { mode: 0o755 });
     ensureDirInFrontOfPath(shimDir);
   }
 
@@ -138,6 +145,16 @@ oShell.Run "node ""${launchJs}"" --target ""${sp.exePath}"" --cwd ""${sp.progDir
         description: 'Claude Science (Proxy & Geo-Guard Protected)'
       });
     }
+    createWindowsShortcut(
+      path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Claude Science (Read-Only).lnk'),
+      {
+        targetPath: process.execPath,
+        args: `"${path.join(shimDir, 'science-reader-server.js')}"`,
+        workDir: shimDir,
+        iconLocation: `${sp.exePath},0`,
+        description: 'Claude Science Local Read-Only Archive Viewer'
+      }
+    );
     console.log('      Updated Desktop + Start Menu shortcuts ->', launcherVbs);
   } else if (PLATFORM === 'linux') {
     const appDir = path.join(HOME, '.local', 'share', 'applications');
