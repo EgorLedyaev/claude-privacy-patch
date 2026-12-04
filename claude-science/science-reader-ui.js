@@ -4,7 +4,9 @@
  */
 function renderReaderHtml({ mode = 'live' } = {}) {
   const isStatic = mode === 'static';
-  const staticScriptTag = isStatic ? '<script src="./archive-data.js"></script>' : '';
+  const staticScriptTag = isStatic
+    ? '<script src="./archive-data.js"></script>\n<script src="./archive-previews.js"></script>'
+    : '';
 
   return `<!DOCTYPE html>
 <html lang="ru">
@@ -152,12 +154,12 @@ function renderReaderHtml({ mode = 'live' } = {}) {
     .modal-backdrop.open { display: flex; }
     .modal {
       background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
-      max-width: 920px; width: 100%; max-height: 90vh; display: flex; flex-direction: column; overflow: hidden; box-shadow: var(--shadow);
+      max-width: min(1160px, 95vw); width: 100%; max-height: 92vh; display: flex; flex-direction: column; overflow: hidden; box-shadow: var(--shadow);
     }
-    .modal-head { padding: 12px 16px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 10px; }
-    .modal-body { padding: 16px; overflow: auto; flex: 1; }
-    .preview-frame { width: 100%; height: 70vh; border: 1px solid var(--border); border-radius: 8px; background: #fff; }
-    .preview-img { max-width: 100%; max-height: 70vh; display: block; margin: 0 auto; border-radius: 6px; }
+    .modal-head { padding: 12px 16px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .modal-body { padding: 18px 22px; overflow: auto; flex: 1; }
+    .preview-frame { width: 100%; height: 74vh; border: 1px solid var(--border); border-radius: 8px; background: #fff; }
+    .preview-img { max-width: 100%; max-height: 74vh; display: block; margin: 0 auto; border-radius: 6px; }
     .kv-grid { display: grid; grid-template-columns: 150px 1fr; gap: 8px 12px; font-size: 13px; margin: 12px 0; }
     .kv-k { color: var(--muted); font-weight: 600; }
     .mobile-nav { display: none; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface); }
@@ -229,6 +231,7 @@ function renderReaderHtml({ mode = 'live' } = {}) {
         </div>
         <input id="fileFilterInput" class="search-input" type="search" placeholder="Фильтр по имени или расширению..." />
         <label class="check-row"><input id="chkEphemeral" type="checkbox" /> Показывать временные превью</label>
+        <div class="chat-sub">Клик по файлу открывает встроенный рендер / превью</div>
       </div>
       <div class="pane-scroll" id="filesList"></div>
     </aside>
@@ -240,7 +243,10 @@ function renderReaderHtml({ mode = 'live' } = {}) {
   <div class="modal">
     <div class="modal-head">
       <strong id="previewTitle">Файл</strong>
-      <div style="display:flex;gap:8px;">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <button class="btn" id="previewToggleRawBtn" style="display:none;">Исходник</button>
+        <button class="btn" id="previewCopyBtn" style="display:none;">Копировать текст</button>
+        <a id="previewOpenTabLink" class="btn" target="_blank" rel="noopener noreferrer">В новой вкладке</a>
         <a id="previewDownloadLink" class="btn" download>Скачать</a>
         <button class="btn" id="closePreviewBtn">Закрыть</button>
       </div>
@@ -293,6 +299,9 @@ ${staticScriptTag}
     viewingFrameId: null,
     rootChatId: null,
     currentChatData: null,
+    previewText: '',
+    previewExt: '',
+    previewRaw: false,
     fileTab: 'project',
     includeExamples: false,
     includeEphemeral: false,
@@ -431,7 +440,17 @@ ${staticScriptTag}
       if (!line.trim()) { i++; continue; }
 
       const pLines = [];
-      while (i < lines.length && lines[i].trim() && !lines[i].trimStart().startsWith('\`\`\`') && !/^(#{1,4})\\s+/.test(lines[i]) && !/^\\s*[-*]\\s+/.test(lines[i]) && !/^\\s*\\d+\\.\\s+/.test(lines[i]) && !/^\\s*>/.test(lines[i])) {
+      while (
+        i < lines.length
+        && lines[i].trim()
+        && !lines[i].trimStart().startsWith('\`\`\`')
+        && !/^(#{1,4})\\s+/.test(lines[i])
+        && !/^\\s*[-*]\\s+/.test(lines[i])
+        && !/^\\s*\\d+\\.\\s+/.test(lines[i])
+        && !/^\\s*>/.test(lines[i])
+        && !/^\\s*([-*_]){3,}\\s*$/.test(lines[i])
+        && !(lines[i].trim().startsWith('|') && i + 1 < lines.length && /^\\s*\\|?[\\s:-]+\\|[\\s|:-]*$/.test(lines[i + 1]))
+      ) {
         pLines.push(renderInlineMd(esc(lines[i])));
         i++;
       }
@@ -439,6 +458,46 @@ ${staticScriptTag}
     }
 
     return out.join('');
+  }
+
+  function parseCsvRows(raw, delimiter = ',') {
+    const rows = [];
+    let row = [];
+    let cell = '';
+    let inQuotes = false;
+    const s = String(raw || '').replace(/\\r\\n/g, '\\n');
+
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (inQuotes) {
+        if (ch === '"' && s[i + 1] === '"') {
+          cell += '"';
+          i += 1;
+        } else if (ch === '"') {
+          inQuotes = false;
+        } else {
+          cell += ch;
+        }
+      } else if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === delimiter) {
+        row.push(cell);
+        cell = '';
+      } else if (ch === '\\n') {
+        row.push(cell);
+        if (row.some(c => c !== '')) rows.push(row);
+        row = [];
+        cell = '';
+        if (rows.length >= 200) break;
+      } else {
+        cell += ch;
+      }
+    }
+    if (cell !== '' || row.length > 0) {
+      row.push(cell);
+      rows.push(row);
+    }
+    return rows;
   }
 
   function getFileUrl(art, download = false) {
@@ -680,6 +739,40 @@ ${staticScriptTag}
     renderFilesPane();
   }
 
+  function renderTextPreviewBody() {
+    const body = document.getElementById('previewBody');
+    const toggleBtn = document.getElementById('previewToggleRawBtn');
+    const ext = state.previewExt;
+    const text = state.previewText || '';
+
+    if (state.previewRaw) {
+      toggleBtn.textContent = 'Рендер';
+      body.innerHTML = '<pre style="white-space:pre-wrap;word-break:break-word;margin:0;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;">'
+        + esc(text.slice(0, 400000)) + '</pre>';
+      return;
+    }
+
+    toggleBtn.textContent = 'Исходник';
+    if (ext === 'md') {
+      body.innerHTML = '<div class="msg-body">' + renderMarkdown(text) + '</div>';
+    } else if (ext === 'csv' || ext === 'tsv') {
+      const rows = parseCsvRows(text, ext === 'tsv' ? '\\t' : ',');
+      body.innerHTML = '<table class="md-table">' + rows.map((r, ri) =>
+        '<tr>' + r.map(c => (ri === 0 ? '<th>' : '<td>') + esc(c) + (ri === 0 ? '</th>' : '</td>')).join('') + '</tr>'
+      ).join('') + '</table>';
+    } else if (ext === 'json') {
+      let pretty = text;
+      try { pretty = JSON.stringify(JSON.parse(text), null, 2); } catch {}
+      body.innerHTML = '<pre style="white-space:pre-wrap;word-break:break-word;margin:0;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;">'
+        + esc(pretty.slice(0, 400000)) + '</pre>';
+    } else if (ext === 'html') {
+      body.innerHTML = '<iframe class="preview-frame" sandbox srcdoc="' + esc(text) + '"></iframe>';
+    } else {
+      body.innerHTML = '<pre style="white-space:pre-wrap;word-break:break-word;margin:0;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;">'
+        + esc(text.slice(0, 400000)) + '</pre>';
+    }
+  }
+
   async function openArtifactPreview(artifactId) {
     const art = state.archive && state.archive.artifacts.find(a => a.id === artifactId);
     if (!art) return;
@@ -687,12 +780,21 @@ ${staticScriptTag}
     const modal = document.getElementById('previewModal');
     const title = document.getElementById('previewTitle');
     const dl = document.getElementById('previewDownloadLink');
+    const openTab = document.getElementById('previewOpenTabLink');
+    const toggleBtn = document.getElementById('previewToggleRawBtn');
+    const copyBtn = document.getElementById('previewCopyBtn');
     const body = document.getElementById('previewBody');
 
     title.textContent = art.displayName + ' (' + formatBytes(art.sizeBytes) + ')';
     const fileUrl = getFileUrl(art, false);
     dl.href = getFileUrl(art, true);
     dl.download = art.displayName;
+    openTab.href = fileUrl;
+    toggleBtn.style.display = 'none';
+    copyBtn.style.display = 'none';
+    state.previewText = '';
+    state.previewExt = '';
+    state.previewRaw = false;
     modal.classList.add('open');
 
     const ext = (art.displayName.split('.').pop() || '').toLowerCase();
@@ -701,34 +803,41 @@ ${staticScriptTag}
       return;
     }
 
-    if (ext === 'pdf' && MODE === 'live') {
+    if (ext === 'pdf') {
       body.innerHTML = '<iframe class="preview-frame" src="' + esc(safeHref(fileUrl)) + '"></iframe>';
       return;
     }
 
     const textExts = ['md', 'txt', 'csv', 'tsv', 'json', 'jsonl', 'py', 'js', 'ts', 'yml', 'yaml', 'toml', 'log', 'html', 'xml', 'r'];
-    if (textExts.includes(ext) && MODE === 'live') {
-      body.textContent = 'Загрузка файла...';
-      try {
-        const res = await fetch(fileUrl);
-        const text = await res.text();
-        if (ext === 'md') {
-          body.innerHTML = '<div class="msg-body">' + renderMarkdown(text) + '</div>';
-        } else if (ext === 'csv') {
-          const rows = text.split(/\\r?\\n/).filter(Boolean).slice(0, 120).map(r => r.split(','));
-          body.innerHTML = '<table class="md-table">' + rows.map((r, ri) =>
-            '<tr>' + r.map(c => (ri === 0 ? '<th>' : '<td>') + esc(c) + (ri === 0 ? '</th>' : '</td>')).join('') + '</tr>'
-          ).join('') + '</table>';
-        } else {
-          body.innerHTML = '<pre style="white-space:pre-wrap;word-break:break-word;margin:0;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;">' + esc(text.slice(0, 300000)) + '</pre>';
+    if (textExts.includes(ext)) {
+      const staticPreviews = (typeof window !== 'undefined' && window.__SCIENCE_PREVIEWS__) || {};
+      let text = MODE === 'static' ? staticPreviews[art.id] : null;
+
+      if (text == null && MODE === 'live') {
+        body.textContent = 'Загрузка файла...';
+        try {
+          const res = await fetch(fileUrl);
+          text = await res.text();
+        } catch (e) {
+          body.textContent = 'Не удалось загрузить файл: ' + e.message;
+          return;
         }
-      } catch (e) {
-        body.textContent = 'Не удалось загрузить файл: ' + e.message;
       }
-      return;
+
+      if (typeof text === 'string') {
+        state.previewText = text;
+        state.previewExt = ext;
+        state.previewRaw = false;
+        copyBtn.style.display = 'inline-flex';
+        if (['md', 'csv', 'tsv', 'json', 'html'].includes(ext)) {
+          toggleBtn.style.display = 'inline-flex';
+        }
+        renderTextPreviewBody();
+        return;
+      }
     }
 
-    body.innerHTML = '<p>Для формата <code>.' + esc(ext) + '</code> нажмите «Скачать» выше или откройте файл напрямую:</p>'
+    body.innerHTML = '<p>Предпросмотр для формата <code>.' + esc(ext) + '</code> недоступен (либо файл крупный в оффлайн-режиме). Откройте его в системе или через локальный <code>claude-science-reader</code>:</p>'
       + '<p><a class="btn btn-primary" href="' + esc(safeHref(getFileUrl(art, true))) + '" download="' + esc(art.displayName) + '">Открыть / Скачать файл</a></p>';
   }
 
@@ -813,19 +922,40 @@ ${staticScriptTag}
     if (card) openArtifactPreview(card.dataset.artId);
   });
 
-  document.getElementById('messagesContainer').addEventListener('click', (e) => {
+  function handleCopyCodeClick(e) {
     const copyBtn = e.target.closest('.copy-code');
-    if (copyBtn) {
-      const codeEl = copyBtn.parentElement.querySelector('code');
-      if (codeEl && navigator.clipboard) {
-        navigator.clipboard.writeText(codeEl.textContent || '');
-        copyBtn.textContent = 'Скопировано';
-        setTimeout(() => { copyBtn.textContent = 'Копировать'; }, 1200);
-      }
-      return;
+    if (!copyBtn) return false;
+    const codeEl = copyBtn.parentElement.querySelector('code');
+    if (codeEl && navigator.clipboard) {
+      navigator.clipboard.writeText(codeEl.textContent || '');
+      copyBtn.textContent = 'Скопировано';
+      setTimeout(() => { copyBtn.textContent = 'Копировать'; }, 1200);
     }
+    return true;
+  }
+
+  document.getElementById('messagesContainer').addEventListener('click', (e) => {
+    if (handleCopyCodeClick(e)) return;
     const imgEl = e.target.closest('img[data-art-id]');
     if (imgEl) openArtifactPreview(imgEl.dataset.artId);
+  });
+
+  document.getElementById('previewBody').addEventListener('click', (e) => {
+    handleCopyCodeClick(e);
+  });
+
+  document.getElementById('previewToggleRawBtn').addEventListener('click', () => {
+    state.previewRaw = !state.previewRaw;
+    renderTextPreviewBody();
+  });
+
+  document.getElementById('previewCopyBtn').addEventListener('click', (e) => {
+    if (state.previewText && navigator.clipboard) {
+      navigator.clipboard.writeText(state.previewText);
+      const btn = e.currentTarget;
+      btn.textContent = 'Скопировано';
+      setTimeout(() => { btn.textContent = 'Копировать текст'; }, 1200);
+    }
   });
 
   document.getElementById('subframeBar').addEventListener('click', (e) => {

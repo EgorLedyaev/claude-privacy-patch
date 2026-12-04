@@ -165,8 +165,9 @@ function ensureUniqueDestPath(dirPath, desiredFilename, usedSet) {
   let candidate = clean;
   let n = 2;
   while (
-    (usedSet && usedSet.has(path.join(dirPath, candidate).toLowerCase())) ||
-    fs.existsSync(path.join(dirPath, candidate))
+    usedSet
+      ? usedSet.has(path.join(dirPath, candidate).toLowerCase())
+      : fs.existsSync(path.join(dirPath, candidate))
   ) {
     candidate = `${stem} (${n})${ext}`;
     n += 1;
@@ -665,6 +666,13 @@ function chatToMarkdown(chatData, opts = {}) {
   return lines.join('\n');
 }
 
+const PREVIEW_TEXT_EXTS = new Set([
+  '.md', '.txt', '.csv', '.tsv', '.json', '.jsonl',
+  '.py', '.js', '.ts', '.yml', '.yaml', '.toml', '.log', '.r', '.xml', '.html'
+]);
+const MAX_INLINE_MD_BYTES = 2 * 1024 * 1024;
+const MAX_INLINE_TEXT_BYTES = 307200;
+
 function exportScienceArchive(opts = {}) {
   const outDir = path.resolve(opts.outDir || path.join(HOME, 'Documents', 'ClaudeScience-Export'));
   const index = loadArchiveIndex(opts);
@@ -684,6 +692,7 @@ function exportScienceArchive(opts = {}) {
   let exportedFiles = 0;
   let missingFiles = 0;
   const exportedArtifacts = [];
+  const previewTexts = {};
 
   for (const art of index.artifacts) {
     const projInfo = projectDirs.get(art.projectId);
@@ -702,6 +711,14 @@ function exportScienceArchive(opts = {}) {
     const { filename: uniqueName, fullPath: dstFile } = ensureUniqueDestPath(targetDir, art.displayName, usedPaths);
     fs.copyFileSync(art.sourcePath, dstFile);
     exportedFiles += 1;
+
+    const ext = path.extname(art.displayName).toLowerCase();
+    const maxBytes = ext === '.md' ? MAX_INLINE_MD_BYTES : MAX_INLINE_TEXT_BYTES;
+    if (PREVIEW_TEXT_EXTS.has(ext) && art.sizeBytes <= maxBytes) {
+      try {
+        previewTexts[art.id] = fs.readFileSync(art.sourcePath, 'utf8');
+      } catch {}
+    }
 
     const relFromOut = path.relative(outDir, dstFile).replace(/\\/g, '/');
     exportedArtifacts.push({
@@ -765,9 +782,11 @@ function exportScienceArchive(opts = {}) {
     transcripts: staticTranscripts
   };
 
-  // Escape '</script' sequences safely when embedding JSON into an HTML script file
+  // Escape '</script' sequences safely when embedding JSON into HTML script files
   const safeJson = JSON.stringify(archivePayload).replace(/<\//g, '<\\/');
+  const safePreviews = JSON.stringify(previewTexts).replace(/<\//g, '<\\/');
   fs.writeFileSync(path.join(outDir, 'archive-data.js'), `window.__SCIENCE_ARCHIVE__ = ${safeJson};\n`, 'utf8');
+  fs.writeFileSync(path.join(outDir, 'archive-previews.js'), `window.__SCIENCE_PREVIEWS__ = ${safePreviews};\n`, 'utf8');
   fs.writeFileSync(path.join(outDir, 'index.html'), renderReaderHtml({ mode: 'static' }), 'utf8');
 
   return {

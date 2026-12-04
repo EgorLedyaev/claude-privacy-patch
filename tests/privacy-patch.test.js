@@ -584,7 +584,11 @@ test('science-archive snapshots WAL DB, preserves user chats in Example project,
     assert.ok(fs.existsSync(path.join(exportDir, 'Real Research', 'Reports', 'Final', 'Тест.txt')));
     assert.ok(fs.existsSync(path.join(exportDir, 'Real Research', '_chats', 'Main Analysis.md')));
     assert.ok(fs.existsSync(path.join(exportDir, 'archive-data.js')));
+    assert.ok(fs.existsSync(path.join(exportDir, 'archive-previews.js')));
     assert.ok(fs.existsSync(path.join(exportDir, 'index.html')));
+    const previewJs = fs.readFileSync(path.join(exportDir, 'archive-previews.js'), 'utf8');
+    assert.ok(previewJs.includes('window.__SCIENCE_PREVIEWS__'));
+    assert.ok(previewJs.includes('Привет мир'));
 
     let launched = 0;
     const srv = createReaderServer({ scienceDir, launchScience: () => { launched += 1; } });
